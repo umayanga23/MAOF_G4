@@ -130,6 +130,24 @@ pub struct Settings {
     pub memory_policy: MemoryPolicy,
     #[serde(default = "default_tool_budget")]
     pub tool_budget: u64,
+    /// Cloud model services agents may use. API keys are never stored here (OS credential store).
+    #[serde(default)]
+    pub providers: Vec<ModelProvider>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// OpenAI, Groq, OpenRouter, Together, LM Studio and other /chat/completions services.
+    OpenAiCompatible,
+    Anthropic,
+    Gemini,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelProvider {
+    pub id: String,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
 }
 fn default_tool_budget() -> u64 {
     48
@@ -152,6 +170,7 @@ impl Default for Settings {
             max_retries: 1,
             memory_policy: MemoryPolicy::default(),
             tool_budget: default_tool_budget(),
+            providers: vec![],
         }
     }
 }
@@ -172,6 +191,9 @@ pub struct Agent {
     /// None preserves existing Ollama agent definitions and checkpoints.
     #[serde(default)]
     pub external: Option<ExternalAgent>,
+    /// A cloud provider from `Settings.providers`; None uses local Ollama at `Settings.endpoint`.
+    #[serde(default)]
+    pub provider_id: Option<String>,
     /// Reviewed service claims only; never instructions, credentials or authority.
     #[serde(default)]
     pub discovery: Option<AgentDiscovery>,

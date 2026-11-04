@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import nodeGraph from '../assets/node-graph.svg';
+import markMint from '../assets/maof-mark-mint.svg';
 import googleG from '../assets/google-g.svg';
 import spinner from '../assets/spinner.svg';
 import './auth.css';
@@ -19,15 +19,36 @@ function strength(password: string) {
     .filter(Boolean).length;
 }
 
+// Agent chips around the logo mark, in brand-panel coordinates (Figma frame 01-Login, 720 px wide).
+const CHIPS = [
+  { label: 'Research Agent', x: 76, y: 150, w: 157, dot: '#22c55e', line: 'M233 170L333 315' },
+  { label: 'Writer Agent', x: 489, y: 260, w: 151, dot: '#f59e0b', line: 'M489 278L422 302' },
+  { label: 'Reviewer Agent', x: 90, y: 460, w: 157, dot: '#14b8a6', line: 'M247 478L288 429' },
+];
+const HEXAGON = '360,131.5 540.6,235.75 540.6,444.25 360,548.5 179.4,444.25 179.4,235.75';
+const POINTS = ['Local-first: your data and keys stay on this PC.', 'Approve risky actions before an agent runs them.', 'Every engine decision is logged and auditable.'];
+
 function BrandPanel() {
   return (
     <div className="auth-brand">
       <div className="auth-logo">
-        <div className="auth-logo-mark" />
-        <span className="auth-logo-text">MAOF</span>
+        <img src={markMint} width={40} height={40} alt="" />
+        <div><span className="auth-logo-text">MAOF</span><span className="auth-logo-sub">Multi-Agent Orchestration</span></div>
       </div>
-      <img className="auth-graph" src={nodeGraph} width={420} height={260.75} alt="" />
+      <svg className="auth-art" viewBox="0 0 720 600" aria-hidden="true">
+        <polygon points={HEXAGON} className="auth-art-hex" />
+        {CHIPS.map(c => <path key={c.label} d={c.line} className="auth-art-line" />)}
+        <image href={markMint} x={260} y={242} width={200} height={200} />
+        {CHIPS.map(c => (
+          <g key={c.label} className="auth-art-chip">
+            <rect x={c.x} y={c.y} width={c.w} height={37} rx={6} />
+            <circle cx={c.x + 17} cy={c.y + 18.5} r={3.5} fill={c.dot} />
+            <text x={c.x + 30} y={c.y + 23}>{c.label}</text>
+          </g>
+        ))}
+      </svg>
       <p className="auth-tagline">Run your AI agents with control.</p>
+      <ul className="auth-points">{POINTS.map(p => <li key={p}>{p}</li>)}</ul>
       <p className="auth-version">v0.1.0</p>
     </div>
   );
@@ -77,7 +98,7 @@ export function AuthScreen({ onContinueOffline, status = { kind: 'form' } }: { o
             <h2>You're signed in</h2>
             <p className="auth-sub">{status.email}</p>
             <p className="auth-sub">Connected with {status.provider}</p>
-            <button type="button" className="auth-btn auth-btn-primary" onClick={onContinueOffline}>Open dashboard</button>
+            <button type="button" className="auth-btn auth-btn-primary" onClick={onContinueOffline}>Open workflows</button>
             <button type="button" className="auth-btn auth-btn-ghost">Switch account</button>
           </div></div>
         ) : (

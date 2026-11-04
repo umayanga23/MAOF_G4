@@ -7,14 +7,20 @@
 :root {
   --bg-app: #f6f7f9;
   --bg-surface: #ffffff;
-  --bg-sidebar: #111827;
+  --bg-sidebar: #18272e;
+  --bg-panel-2: #22343c;
   --bg-hover: #f3f4f6;
   --border-default: #e5e7eb;
   --text-primary: #111827;
   --text-secondary: #6b7280;
   --text-on-brand: #ffffff;
   --text-sidebar: #9ca3af;
-  --brand-primary: #4f46e5;
+  --text-on-mint: #0b1a20;
+  /* Text on --brand-primary fills (buttons). */
+  --text-on-primary: #ffffff;
+  /* Brand sheet (maof-brand-preview.png): accent for light backgrounds, mint for dark ones. */
+  --brand-primary: #0b8068;
+  --brand-mint: #72dfbf;
   --status-running: #16a34a;
   --status-idle: #6b7280;
   --status-paused: #d97706;
@@ -31,7 +37,7 @@
   --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.06);
 }
 
-/* Values from the "05-Workflow / Plan (Dark)" frame. completed/failed are not in that frame and follow the same step. */
+/* Dark surfaces from the "05-Workflow / Plan (Dark)" frame; the brand switches to mint with dark text, as in the brand sheet. */
 :root[data-theme='dark'] {
   --bg-app: #0f1115;
   --bg-surface: #171a21;
@@ -39,7 +45,8 @@
   --border-default: #2a2f3a;
   --text-primary: #f3f4f6;
   --text-secondary: #9ca3af;
-  --brand-primary: #6366f1;
+  --brand-primary: #72dfbf;
+  --text-on-primary: #0b1a20;
   --status-running: #22c55e;
   --status-idle: #9ca3af;
   --status-paused: #f59e0b;

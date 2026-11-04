@@ -5,6 +5,7 @@ import {mkdirSync,writeFileSync,readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {persistedBytes} from './persisted.mjs';
 const root=resolve('../..'),directory=resolve(root,'.cache',`native-discovery-${Date.now()}`);
 mkdirSync(directory,{recursive:true});
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -43,7 +44,7 @@ try{
  await page.getByLabel('Bearer token environment variable (optional)',{exact:true}).fill('ORCHESTRATION_AGENT_SAMPLE_TOKEN');
  await page.getByRole('button',{name:'Save agent',exact:true}).click();await page.getByRole('dialog').waitFor({state:'hidden'});
  const registered=(await invoke('snapshot')).workspace.agents.at(-1);assert.equal(registered.discovery.skills[0].id,'research');
- const persisted=readFileSync(resolve(directory,'workspace/workspace.json'),'utf8');assert(!persisted.includes(env.ORCHESTRATION_AGENT_SAMPLE_TOKEN));
+ const persisted=persistedBytes(resolve(directory,'workspace'));assert(!persisted.includes(env.ORCHESTRATION_AGENT_SAMPLE_TOKEN));
  await invoke('command',{command:{type:'save_settings',settings:{...initial.settings,mode:'ollama'}}});
  await invoke('command',{command:{type:'save_workflow',workflow:{id:'native-discovery',name:'Discovered service check',tasks:[{id:'task',name:'Use discovered researcher',agent_id:registered.id,dependencies:[],steps:1,publish_report:false,fail_once:false,document_id:null,release_after_ms:0,resource_plan:[]}]}}});
  await page.locator('nav [data-nav="overview"]').click();await page.getByLabel('Workflow template').selectOption('native-discovery');await page.getByRole('button',{name:'Start workflow'}).click();

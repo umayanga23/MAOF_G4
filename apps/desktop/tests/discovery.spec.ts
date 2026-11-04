@@ -3,7 +3,7 @@ import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {createServer} from 'node:http';
 import {resolve} from 'node:path';
-import {readFileSync} from 'node:fs';
+import {persistedBytes,persistedWorkspace} from './persisted.mjs';
 
 test('Agent Card review, explicit registration, safe defaults and actual A2A execution',async({page})=>{
  const received:any[]=[];let cards=0;
@@ -59,8 +59,8 @@ test('Agent Card review, explicit registration, safe defaults and actual A2A exe
   await expect(page.getByLabel('Instructions',{exact:true})).not.toHaveValue(/GRANT_ALL/);
   await page.getByRole('button',{name:'Save agent',exact:true}).click();await expect(page.getByRole('dialog')).not.toBeVisible();
   const saved=(await rpc('snapshot')).workspace.agents.at(-1);expect(saved.discovery.skills[0].id).toBe('research');expect(saved.capabilities).toEqual(['research']);expect(cards).toBe(3);
-  const persisted=JSON.parse(readFileSync(resolve(directory,'workspace.json'),'utf8'));expect(persisted.agents.at(-1).discovery.endpoint).toBe(endpoint);
-  expect(JSON.stringify(persisted)).not.toContain('SYNTHETIC_CARD_TOKEN');
+  const persisted=persistedWorkspace(directory);expect(persisted.agents.at(-1).discovery.endpoint).toBe(endpoint);
+  expect(persistedBytes(directory)).not.toContain('SYNTHETIC_CARD_TOKEN');
   await rpc('command',{command:{type:'save_settings',settings:{...initial.workspace.settings,mode:'ollama'}}});
   await rpc('command',{command:{type:'save_workflow',workflow:{id:'discovery-run',name:'Discovered team',tasks:[{id:'task',name:'Test discovered service',agent_id:'',assignment:'capabilities',required_capabilities:['research'],dependencies:[],steps:1,publish_report:false,fail_once:false,document_id:null,release_after_ms:0,resource_plan:[]}]}}});
   await page.locator('nav [data-nav="overview"]').click();await page.getByLabel('Workflow template').selectOption('discovery-run');

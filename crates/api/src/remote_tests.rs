@@ -300,8 +300,9 @@ async fn restart_gets_saved_task_without_submission_or_new_budget_and_fences_old
         r.tasks[0].remote.as_ref().unwrap().task_id.is_some()
     })
     .await;
-    let disk: Workspace =
-        serde_json::from_slice(&std::fs::read(path.join("workspace.json")).unwrap()).unwrap();
+    let disk: Workspace = storage::checkpoint::Store::read_saved(&path)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         disk.runs[0].tasks[0]
             .remote

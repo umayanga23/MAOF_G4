@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type ComponentType } from 'react';
 import { Activity, Bell, Bot, FileText, LayoutDashboard, ListChecks, Moon, ScrollText, Search, Settings, ShieldCheck, Sun, Workflow } from 'lucide-react';
 import { useWorkspace, WorkspaceProvider } from './workspace';
 import { WorkflowsPage } from '../workflows/WorkflowsPage';
+import { ProvidersPanel } from '../settings/ProvidersPanel';
+import markMint from '../assets/maof-mark-mint.svg';
 import './shell.css';
 
 type NavItem = { id: string; label: string; icon: ComponentType<{ size?: number; strokeWidth?: number }> };
@@ -76,7 +78,7 @@ function Shell() {
   return (
     <div className="mx-shell">
       <aside className="mx-sidebar">
-        <div className="mx-logo"><div className="mx-logo-mark" /><span>MAOF</span></div>
+        <div className="mx-logo"><img src={markMint} width={28} height={28} alt="" /><span>MAOF</span></div>
         <nav className="mx-nav" aria-label="Main">{NAV.map(navButton)}</nav>
         <div className="mx-sidebar-bottom">
           <nav className="mx-nav" aria-label="Workspace">{navButton(SETTINGS)}</nav>
@@ -101,6 +103,7 @@ function Shell() {
         </header>
         <main className="mx-content">
           {page === 'workflows' && <WorkflowsPage query={query} onCrumb={setCrumb} />}
+          {page === 'settings' && <ProvidersPanel />}
           <div id="legacy-root" className="legacy-host" data-hidden={page === 'workflows'} />
         </main>
         <footer className="mx-status">

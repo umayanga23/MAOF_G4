@@ -13,6 +13,8 @@ async fn main() -> Result<(), String> {
             .nth(1)
             .ok_or("Provide a test workspace path")?,
     );
+    // Tests must never write the real OS credential store.
+    llm::secrets::install(Box::new(llm::secrets::MemoryStore::default()))?;
     let service = Service::open(&directory)?;
     let mut settings = service.snapshot().await.workspace.settings;
     settings.demo_delay_ms = 450;
@@ -55,6 +57,25 @@ async fn main() -> Result<(), String> {
                 Ok(config) => service.export_experiment(config).await.map(Value::String),
                 Err(e) => Err(e.to_string()),
             },
+            "provider_keys" => service
+                .provider_keys()
+                .await
+                .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string())),
+            "set_provider_key" => service
+                .set_provider_key(
+                    args["providerId"].as_str().unwrap_or(""),
+                    args["key"].as_str().unwrap_or(""),
+                )
+                .await
+                .map(|_| Value::Null),
+            "delete_provider_key" => service
+                .delete_provider_key(args["providerId"].as_str().unwrap_or(""))
+                .await
+                .map(|_| Value::Null),
+            "test_provider" => service
+                .test_provider(args["providerId"].as_str().unwrap_or(""))
+                .await
+                .and_then(|m| serde_json::to_value(m).map_err(|e| e.to_string())),
             _ => Err("Unknown test command".into()),
         };
         let response = match result {

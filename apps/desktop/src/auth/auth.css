@@ -5,13 +5,21 @@
 :where(.auth) :is(button,input){font:inherit}
 
 /* Brand panel */
-.auth-brand{position:relative;flex:0 0 min(720px,50%);display:flex;flex-direction:column;align-items:flex-start;padding:48px;background:var(--bg-sidebar);overflow:clip}
-.auth-logo{display:flex;align-items:center;gap:12px}
-.auth-logo-mark{width:32px;height:32px;border-radius:9px;background:var(--brand-primary)}
-.auth-logo-text{font-size:18px;line-height:26px;font-weight:600;color:var(--text-on-brand)}
-.auth-graph{position:absolute;left:280px;top:90px}
-.auth-tagline{margin-top:auto;max-width:420px;font-size:28px;line-height:36px;font-weight:600;color:var(--text-on-brand)}
-.auth-version{font-size:12px;line-height:16px;color:var(--text-sidebar)}
+.auth-brand{position:relative;flex:0 0 50%;display:flex;flex-direction:column;align-items:flex-start;padding:48px;background:var(--bg-sidebar);overflow:clip}
+.auth-logo{position:relative;z-index:1;display:flex;align-items:center;gap:12px;margin-top:-6px}
+.auth-logo > div{display:flex;flex-direction:column}
+.auth-logo-text{font-size:18px;line-height:22px;font-weight:600;color:var(--text-on-brand)}
+.auth-logo-sub{font-size:12px;line-height:16px;color:var(--text-sidebar)}
+.auth-art{position:absolute;left:0;top:0;width:100%;max-width:720px;height:auto}
+.auth-art-hex{fill:var(--bg-panel-2)}
+.auth-art-line{fill:none;stroke:var(--brand-mint);stroke-opacity:.45;stroke-width:1.25}
+.auth-art-chip rect{fill:var(--bg-panel-2);stroke:rgba(255,255,255,.14)}
+.auth-art-chip text{font:500 12px var(--font-sans);fill:#e5e7eb}
+.auth-tagline{position:relative;margin-top:auto;max-width:420px;font-size:28px;line-height:36px;font-weight:600;color:var(--text-on-brand)}
+.auth-points{display:flex;flex-direction:column;gap:12px;margin:18px 0 0;padding:0;list-style:none}
+.auth-points li{display:flex;align-items:center;gap:12px;font-size:13px;line-height:18px;color:#c3cad0}
+.auth-points li::before{content:'';flex:none;width:7px;height:7px;border-radius:2px;background:var(--brand-mint)}
+.auth-version{margin-top:28px;font-size:12px;line-height:16px;color:var(--text-sidebar)}
 
 /* Form panel */
 .auth-panel{flex:1 1 0;min-width:0;display:flex;align-items:center;justify-content:center;padding:32px}
@@ -54,7 +62,7 @@
 .auth-check input{width:16px;height:16px;margin:0;accent-color:var(--brand-primary);cursor:pointer}
 .auth-link{border:0;padding:0;background:none;font-size:13px;line-height:18px;font-weight:500;color:var(--brand-primary);cursor:pointer}
 
-/* Figma fills this banner solid red with dark text, which is unreadable; a tint keeps the same colour token. */
+/* Light red tint with a red border, as in the 01-Login / Error frame. */
 .auth-error{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border:1px solid var(--status-failed);border-radius:var(--radius-card);background:color-mix(in srgb,var(--status-failed) 8%,var(--bg-surface))}
 .auth-error strong{font-size:13px;line-height:18px;font-weight:500}
 .auth-error span{font-size:12px;line-height:16px;color:var(--text-secondary)}

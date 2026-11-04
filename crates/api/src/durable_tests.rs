@@ -54,8 +54,9 @@ async fn slow_commit_keeps_snapshots_responsive_and_publishes_only_after_ack() {
     assert_eq!(snap.workspace.agents[0].name, old.name);
     assert!(snap.writer.busy);
     assert!(receipt.try_recv().is_err());
-    let disk: Workspace =
-        serde_json::from_slice(&std::fs::read(path.join("workspace.json")).unwrap()).unwrap();
+    let disk: Workspace = storage::checkpoint::Store::read_saved(&path)
+        .unwrap()
+        .unwrap();
     assert_eq!(disk.agents[0].name, old.name);
     drop(write);
     receipt.await.unwrap().unwrap();
@@ -154,7 +155,7 @@ async fn failed_or_panicked_writer_retains_old_state_and_freezes_new_dispatch() 
         let (path, service) = open();
         let initial = service.snapshot().await.workspace.agents[0].clone();
         if !panic {
-            std::fs::create_dir(path.join("workspace.json.tmp")).unwrap();
+            std::fs::write(path.join("fail-writes"), "").unwrap();
         }
         let write = hold(&service, panic);
         let mut agent = initial.clone();

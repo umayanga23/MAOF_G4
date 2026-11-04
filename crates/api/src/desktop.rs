@@ -204,6 +204,7 @@ impl Service {
         match command {
             Command::SaveAgent { mut agent } => {
                 engine::validate_agent(&agent)?;
+                engine::validate_agent_provider(&agent, &next.settings)?;
                 if let Some(old) = next.agents.iter_mut().find(|a| a.id == agent.id) {
                     agent.version = old.version + 1;
                     *old = agent;
@@ -247,6 +248,9 @@ impl Service {
             }
             Command::SaveSettings { settings } => {
                 engine::validate_settings(&settings)?;
+                for agent in &next.agents {
+                    engine::validate_agent_provider(agent, &settings)?;
+                }
                 next.settings = settings;
             }
             Command::Launch {

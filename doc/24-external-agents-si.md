@@ -241,7 +241,7 @@ Remote agent එකේ අභ්‍යන්තර tools අපේ local permiss
 | [Runtime routing](../crates/llm/src/local.rs) | Demo simulation හෝ pinned agent අනුව local/external execution |
 | [Desktop service](../crates/api/src/desktop.rs) / [A2A lifecycle](../crates/api/src/remote.rs) | Durable dispatch/remote identity, stop/state gates සහ restart/cancel/status observation |
 | [Coordinator](../crates/orchestrator/src/prototype/mod.rs) | Existing priority, admission, dependencies, completion සහ uncertain-usage settlement |
-| [Desktop UI](../apps/desktop/src/main.ts) | Agent connection editor සහ Live mode |
+| [Desktop UI](../apps/desktop/src/legacy-app.ts) | Agent connection editor සහ Live mode |
 | [Sample agent service](../examples/external_agent_server.py) | Ollama නැතිව HTTP/A2A integration පෙන්වන independent synthetic service |
 
 අලුත් external service එකක් connect කළත් task run එකේ agent version/config

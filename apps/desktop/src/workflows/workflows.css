@@ -20,7 +20,7 @@
 /* Buttons */
 .wf-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:36px;padding:0 14px;border:1px solid transparent;border-radius:var(--radius-input);background:none;font-size:14px;line-height:20px;font-weight:500;white-space:nowrap;cursor:pointer}
 .wf-btn:disabled{opacity:.5;cursor:default}
-.wf-btn-primary{background:var(--brand-primary);color:var(--text-on-brand)}
+.wf-btn-primary{background:var(--brand-primary);color:var(--text-on-primary)}
 .wf-btn-danger{background:var(--status-failed);color:var(--text-on-brand)}
 .wf-btn-outline{background:var(--bg-surface);border-color:var(--border-default)}
 .wf-btn-ghost{color:var(--text-primary)}
@@ -62,12 +62,12 @@
 .wf-pill-link{cursor:pointer;color:var(--brand-primary)}
 
 .wf-card{border:1px solid var(--border-default);border-radius:var(--radius-panel);background:var(--bg-surface);box-shadow:var(--shadow-card)}
-.wf-progress{display:flex;flex-direction:column;gap:10px;padding:12px}
+.wf-progress{display:flex;flex-direction:column;gap:44px;padding:44px 12px 12px}
 .wf-progress strong{font-weight:500}
 .wf-bar{height:6px;border-radius:3px;background:var(--bg-hover);overflow:hidden}
 .wf-bar-fill{height:100%;border-radius:3px;background:var(--tone);transition:width .4s}
-/* Figma fills this banner solid amber, which hides its text; a tint keeps the token. */
-.wf-approval{display:flex;align-items:center;gap:12px;padding:10px 14px;border:1px solid var(--status-paused);border-radius:var(--radius-panel);background:color-mix(in srgb,var(--status-paused) 10%,var(--bg-surface))}
+/* Amber tint with an amber border, as in the Running (needs approval) frame. */
+.wf-approval{display:flex;align-items:center;gap:12px;min-height:120px;padding:10px 14px;border:1px solid var(--status-paused);border-radius:var(--radius-panel);background:color-mix(in srgb,var(--status-paused) 10%,var(--bg-surface))}
 .wf-approval strong{font-weight:500}
 .wf-approval-icon{color:var(--status-paused);flex:none}
 
@@ -99,9 +99,10 @@
 .wf-step-head{display:flex;align-items:center;gap:10px}
 .wf-step-name{display:flex;flex-direction:column;flex:1 1 0;min-width:0}
 .wf-step-name strong{font-weight:500}
-.wf-avatar,.wf-icon{display:flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;border-radius:8px;font-size:11px;line-height:14px;font-weight:600;color:var(--text-on-brand)}
-.wf-avatar{background:var(--brand-primary)}
-.wf-icon{background:var(--tone)}
+.wf-avatar,.wf-icon{display:flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;border-radius:8px;font-size:11px;line-height:14px;font-weight:600}
+/* Tinted tiles with coloured initials or icon (new design), instead of solid fills. */
+.wf-avatar{background:color-mix(in srgb,var(--brand-mint) 28%,var(--bg-surface));color:var(--brand-primary)}
+.wf-icon{background:color-mix(in srgb,var(--tone) 16%,var(--bg-surface));color:var(--tone)}
 .wf-instructions{font-size:12px;line-height:16px}
 .wf-group{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px dashed var(--border-default);border-radius:12px}
 .wf-group-head{display:flex;align-items:center;gap:8px}

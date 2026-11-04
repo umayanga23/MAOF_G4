@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import type { Snapshot, Workflow } from '../types';
+import type { Settings, Snapshot, Workflow } from '../types';
 
 /** Commands accepted by the Rust `command` handler that the React pages send. */
 export type Command =
@@ -8,7 +8,8 @@ export type Command =
   | { type: 'control'; run_id: string; action: 'pause' | 'resume' | 'stop' }
   | { type: 'approve'; run_id: string; task_id: string; allow: boolean }
   | { type: 'approve_document'; run_id: string; task_id: string; request_id: string; allow: boolean }
-  | { type: 'save_workflow'; workflow: Workflow };
+  | { type: 'save_workflow'; workflow: Workflow }
+  | { type: 'save_settings'; settings: Settings };
 
 interface WorkspaceValue {
   /** False in a plain browser preview: there is no Rust engine to talk to. */
@@ -59,6 +60,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     try {
       await invoke('command', { command });
       await refresh();
+      // The classic pages keep their own copy of the workspace; ask them to reload it now.
+      window.dispatchEvent(new Event('workspace:changed'));
       return true;
     } catch (e) {
       toast(String(e), true);

@@ -44,6 +44,36 @@ async fn export_experiment(
     service.export_experiment(config).await
 }
 
+// API keys go straight to the OS credential store; see api::providers.
+#[tauri::command]
+async fn provider_keys(
+    service: State<'_, Arc<Service>>,
+) -> Result<Vec<api::providers::ProviderStatus>, String> {
+    service.provider_keys().await
+}
+#[tauri::command]
+async fn set_provider_key(
+    service: State<'_, Arc<Service>>,
+    provider_id: String,
+    key: String,
+) -> Result<(), String> {
+    service.set_provider_key(&provider_id, &key).await
+}
+#[tauri::command]
+async fn delete_provider_key(
+    service: State<'_, Arc<Service>>,
+    provider_id: String,
+) -> Result<(), String> {
+    service.delete_provider_key(&provider_id).await
+}
+#[tauri::command]
+async fn test_provider(
+    service: State<'_, Arc<Service>>,
+    provider_id: String,
+) -> Result<Vec<String>, String> {
+    service.test_provider(&provider_id).await
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -68,7 +98,11 @@ fn main() {
             compare_schedulers,
             export_evaluation,
             compare_experiment,
-            export_experiment
+            export_experiment,
+            provider_keys,
+            set_provider_key,
+            delete_provider_key,
+            test_provider
         ])
         .run(tauri::generate_context!())
         .expect("The desktop app could not start. Check WebView2 and the workspace checkpoint.");

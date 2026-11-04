@@ -6,6 +6,7 @@ import {resolve} from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
 import assert from 'node:assert/strict';
+import {persistedWorkspace} from './persisted.mjs';
 
 const root=resolve('../..'),directory=resolve(root,'.cache',`native-remote-${Date.now()}`);
 mkdirSync(directory,{recursive:true});
@@ -77,7 +78,7 @@ try{
  await command({type:'save_workflow',workflow:{id:'remote-check',name:'Remote lifecycle check',tasks:[{id:'task',name:'Check external result',agent_id:agent.id,dependencies:[],publish_report:false,document_id:null,steps:1,fail_once:false,release_after_ms:0,resource_plan:[]}]}});
  let run=await launch();await openRun(run);
  await page.locator('.remote-panel').filter({hasText:run.tasks[0].remote.task_id}).waitFor();
- const persisted=JSON.parse(readFileSync(resolve(directory,'workspace/workspace.json'),'utf8'));
+ const persisted=persistedWorkspace(resolve(directory,'workspace'));
  assert.equal(persisted.runs.at(-1).tasks[0].remote.task_id,run.tasks[0].remote.task_id);
  const originalId=run.tasks[0].remote.task_id;
  await stopTestDesktop();finished=true;await startDesktop();

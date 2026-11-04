@@ -1,0 +1,35 @@
+/* Settings → Model providers. Sits above the classic Settings forms and matches their page padding. */
+.pv-panel{max-width:1570px;margin:0 auto;padding:35px 40px 0;display:flex;flex-direction:column;gap:16px;color:var(--text-primary)}
+.pv-panel h2{font-size:18px;line-height:26px;font-weight:600}
+.pv-panel h3{font-size:15px;line-height:22px;font-weight:600}
+.pv-hint{max-width:760px;font-size:12px;line-height:18px;color:var(--text-secondary)}
+.pv-list{display:flex;flex-direction:column;gap:10px;margin:0;padding:0;list-style:none}
+.pv-row{display:flex;align-items:flex-start;gap:16px;padding:14px 16px;border:1px solid var(--border-default);border-radius:var(--radius-panel);background:var(--bg-surface)}
+.pv-row-main{display:flex;flex-direction:column;gap:4px;flex:1 1 auto;min-width:0}
+.pv-name{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pv-name strong{font-weight:500}
+.pv-kind{font-size:12px;color:var(--text-secondary)}
+.pv-key{padding:2px 8px;border-radius:10px;font-size:11px;line-height:14px;font-weight:500}
+.pv-key.ok{background:color-mix(in srgb,var(--status-completed) 14%,transparent);color:var(--status-completed)}
+.pv-key.missing{background:color-mix(in srgb,var(--status-paused) 14%,transparent);color:var(--status-paused)}
+.pv-url{font-size:12px;line-height:16px;color:var(--text-secondary);overflow-wrap:anywhere}
+.pv-result{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;overflow-wrap:anywhere}
+.pv-result.ok{color:var(--status-completed)}
+.pv-result.error{color:var(--status-failed)}
+.pv-actions{display:flex;gap:8px;flex:none}
+.pv-btn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 12px;border:1px solid var(--border-default);border-radius:var(--radius-input);background:var(--bg-surface);color:var(--text-primary);font-size:13px;font-weight:500;cursor:pointer}
+.pv-btn:hover:not(:disabled){background:var(--bg-hover)}
+.pv-btn:disabled{opacity:.5;cursor:default}
+.pv-btn.primary{border-color:var(--brand-primary);background:var(--brand-primary);color:var(--text-on-primary)}
+.pv-btn.primary:hover:not(:disabled){background:var(--brand-primary);filter:brightness(1.08)}
+.pv-btn.danger{color:var(--status-failed)}
+.pv-btn:focus-visible{outline:2px solid var(--brand-primary);outline-offset:2px}
+.pv-add{display:flex;flex-direction:column;gap:12px;padding:16px;border:1px dashed var(--border-default);border-radius:var(--radius-panel)}
+.pv-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.pv-grid label{display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:500}
+.pv-grid :is(input,select),.pv-keyform input{height:36px;padding:0 10px;border:1px solid var(--border-default);border-radius:var(--radius-input);background:var(--bg-surface);color:var(--text-primary);font-size:13px;font-weight:400}
+.pv-grid :is(input,select):focus,.pv-keyform input:focus{outline:none;border-color:var(--brand-primary)}
+.pv-add-foot{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.pv-keyform{display:flex;gap:8px;margin-top:6px}
+.pv-keyform input{flex:1 1 auto;min-width:0}
+@media (max-width:1100px){.pv-grid{grid-template-columns:1fr 1fr}.pv-row{flex-direction:column}}

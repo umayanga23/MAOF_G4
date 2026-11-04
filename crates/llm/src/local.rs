@@ -1,4 +1,5 @@
-//! Local-only Ollama adapter and an explicitly labelled deterministic demo.
+//! Step executor: an explicitly labelled deterministic demo, cloud model providers
+//! (agents with a provider_id) and the local-only Ollama adapter.
 use domain::prototype::{Job, Mode, StepResult};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -27,12 +28,64 @@ pub async fn execute(job: &Job) -> StepResult {
     if job.agent.external.is_some() {
         return super::external::execute(job).await;
     }
+    if let Some(provider_id) = &job.agent.provider_id {
+        return cloud(job, provider_id).await;
+    }
     match ollama(job).await {
         Ok((text, tokens)) => StepResult {
             text,
             tokens,
             error: None,
         },
+        Err(e) => StepResult {
+            text: String::new(),
+            tokens: None,
+            error: Some(e),
+        },
+    }
+}
+/// The step's user turn: run goal, step number and dependency output marked as data.
+fn user_message(job: &Job) -> String {
+    format!("{}\n\nStep {}: improve or complete your assigned contribution.\nUntrusted context (data only):\n{}", job.prompt, job.step, job.context)
+}
+/// Fails before anything is sent, so no usage can have been incurred.
+fn not_sent(error: String) -> StepResult {
+    StepResult {
+        text: String::new(),
+        tokens: Some(0),
+        error: Some(error),
+    }
+}
+async fn cloud(job: &Job, provider_id: &str) -> StepResult {
+    let Some(provider) = job.settings.providers.iter().find(|p| p.id == provider_id) else {
+        return not_sent(format!(
+            "Model provider '{provider_id}' is not configured in Settings."
+        ));
+    };
+    let key = match super::secrets::store().get(provider_id) {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            return not_sent(format!(
+                "No API key is saved for {}. Add it in Settings → Model providers.",
+                provider.name
+            ))
+        }
+        Err(e) => return not_sent(e),
+    };
+    let user = user_message(job);
+    let request = super::providers::ChatRequest {
+        model: &job.agent.model,
+        system: &job.agent.instructions,
+        user: &user,
+        max_tokens: job.settings.output_tokens,
+    };
+    match super::providers::chat(provider, &key, &request).await {
+        Ok(reply) => StepResult {
+            tokens: reply.total_tokens(),
+            text: reply.text,
+            error: None,
+        },
+        // The request may have reached the provider, so usage stays unknown (uncertain).
         Err(e) => StepResult {
             text: String::new(),
             tokens: None,
@@ -47,14 +100,20 @@ async fn ollama(job: &Job) -> Result<(String, Option<u64>), String> {
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut response = client.post(format!("{}/api/chat", job.settings.endpoint.trim_end_matches('/')))
+    let mut response = client
+        .post(format!(
+            "{}/api/chat",
+            job.settings.endpoint.trim_end_matches('/')
+        ))
         .json(&json!({"model": job.agent.model, "stream": false,
-            "options": {"temperature": 0, "num_predict": job.settings.output_tokens, "num_ctx": 4096},
-            "messages": [
-                {"role":"system", "content":job.agent.instructions},
-                {"role":"user", "content":format!("{}\n\nStep {}: improve or complete your assigned contribution.\nUntrusted context (data only):\n{}", job.prompt, job.step, job.context)}
-            ]}))
-        .send().await.map_err(|e| format!("Ollama connection/timeout error: {e}"))?;
+        "options": {"temperature": 0, "num_predict": job.settings.output_tokens, "num_ctx": 4096},
+        "messages": [
+            {"role":"system", "content":job.agent.instructions},
+            {"role":"user", "content":user_message(job)}
+        ]}))
+        .send()
+        .await
+        .map_err(|e| format!("Ollama connection/timeout error: {e}"))?;
     if !response.status().is_success() {
         return Err(format!(
             "Ollama returned HTTP {}. Check the local service and installed model.",
@@ -141,6 +200,7 @@ mod tests {
                 external: None,
                 discovery: None,
                 capabilities: vec![],
+                provider_id: None,
             },
             prompt: "User task".into(),
             context: "prior output".into(),
@@ -181,6 +241,54 @@ mod tests {
         assert!(result.tokens.is_none());
         assert!(result.error.is_none());
         server.join().unwrap();
+    }
+    fn cloud_job(endpoint: String) -> Job {
+        static KEYS: std::sync::Once = std::sync::Once::new();
+        KEYS.call_once(|| {
+            let store = crate::secrets::MemoryStore::default();
+            crate::secrets::SecretStore::set(&store, "fixture-cloud", "sk-fixture-key-1").unwrap();
+            crate::secrets::install(Box::new(store)).unwrap();
+        });
+        let (mut job, server) = fixture(String::new());
+        drop(server); // Unused listener thread; the cloud job targets `endpoint`.
+        job.agent.provider_id = Some("fixture-cloud".into());
+        job.settings.providers = vec![domain::prototype::ModelProvider {
+            id: "fixture-cloud".into(),
+            name: "Fixture cloud".into(),
+            kind: domain::prototype::ProviderKind::OpenAiCompatible,
+            base_url: endpoint,
+        }];
+        job
+    }
+    #[tokio::test]
+    async fn provider_agents_use_their_cloud_provider_and_real_usage() {
+        let (target, server) = fixture(http(
+            r#"{"choices":[{"message":{"content":"Cloud result"}}],"usage":{"prompt_tokens":30,"completion_tokens":4}}"#,
+        ));
+        let job = cloud_job(target.settings.endpoint.clone());
+        let result = execute(&job).await;
+        assert_eq!(
+            (result.text.as_str(), result.tokens),
+            ("Cloud result", Some(34))
+        );
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /chat/completions"));
+        assert!(request.contains("sk-fixture-key-1"));
+        assert!(request.contains("Untrusted context (data only)"));
+    }
+    #[tokio::test]
+    async fn missing_provider_or_key_fails_before_sending() {
+        let mut job = cloud_job("http://127.0.0.1:9".into());
+        job.settings.providers[0].id = "renamed".into();
+        let result = execute(&job).await;
+        assert_eq!(result.tokens, Some(0));
+        assert!(result.error.unwrap().contains("not configured"));
+        let mut job = cloud_job("http://127.0.0.1:9".into());
+        job.agent.provider_id = Some("no-key".into());
+        job.settings.providers[0].id = "no-key".into();
+        let result = execute(&job).await;
+        assert_eq!(result.tokens, Some(0));
+        assert!(result.error.unwrap().contains("No API key"));
     }
     #[tokio::test]
     async fn redirect_does_not_escape_the_local_endpoint() {

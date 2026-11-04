@@ -224,15 +224,16 @@ async fn payload_budget_rejects_before_acceptance_and_cancelled_caller_does_not_
     })
     .await
     .unwrap();
-    let saved: Workspace =
-        serde_json::from_slice(&std::fs::read(path.join("workspace.json")).unwrap()).unwrap();
+    let saved: Workspace = storage::checkpoint::Store::read_saved(&path)
+        .unwrap()
+        .unwrap();
     assert_eq!(saved.agents[0].name, "Persist despite cancelled caller");
 }
 #[tokio::test]
 async fn command_ack_requires_persistence_and_store_failure_does_not_publish_mutation() {
     let (path, service) = open();
     let initial = service.snapshot().await.workspace.agents[0].clone();
-    std::fs::create_dir(path.join("workspace.json.tmp")).unwrap();
+    std::fs::write(path.join("fail-writes"), "").unwrap();
     let mut agent = initial.clone();
     agent.name = "Must not appear".into();
     assert!(service.command(Command::SaveAgent { agent }).await.is_err());

@@ -20,3 +20,5 @@ playwright-report/
 __pycache__/
 /doc/screenshots/
 *.log
+# Local documentation (diagrams, drafts). Files already tracked under doc/ stay tracked.
+/doc/

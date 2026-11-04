@@ -3,7 +3,14 @@ name = "storage"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Lets other crates' tests force a failed write (see Store::save). Never enabled in app builds.
+test-hooks = []
+
 [dependencies]
 domain = { path = "../domain" }
+serde.workspace = true
 serde_json.workspace = true
 fs2 = "0.4"
+# SQLite is compiled in, so the desktop app needs no separate database install.
+rusqlite = { version = "0.40", features = ["bundled"] }

@@ -27,6 +27,7 @@ fn job(endpoint: String, protocol: ExternalProtocol) -> Job {
             read_permission: Permission::Deny,
             discovery: None,
             capabilities: vec![],
+            provider_id: None,
             external: Some(ExternalAgent {
                 protocol,
                 endpoint,

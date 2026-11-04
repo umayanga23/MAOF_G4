@@ -53,6 +53,7 @@ pub fn seed() -> Workspace {
         external: None,
         discovery: None,
         capabilities: vec![],
+        provider_id: None,
     })
     .collect();
     let task = |id: &str, name: &str, agent: &str, dependencies: Vec<&str>, publish_report| {
@@ -139,7 +140,52 @@ pub fn validate_settings(s: &Settings) -> Result<(), String> {
     {
         return Err("Use a local Ollama address such as http://127.0.0.1:11434.".into());
     }
+    validate_providers(&s.providers)
+}
+/// Cloud endpoints must use HTTPS; plain HTTP is only accepted for services on this PC (e.g. LM Studio).
+fn validate_providers(providers: &[ModelProvider]) -> Result<(), String> {
+    if providers.len() > 8 {
+        return Err("Up to 8 model providers are supported.".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for p in providers {
+        let local = ["http://127.0.0.1:", "http://localhost:"]
+            .iter()
+            .any(|prefix| p.base_url.starts_with(prefix));
+        if p.id.is_empty()
+            || p.id.len() > 40
+            || !p
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            || !ids.insert(p.id.as_str())
+            || p.name.trim().is_empty()
+            || p.name.len() > 60
+            || p.base_url.len() > 200
+            || !(p.base_url.starts_with("https://") || local)
+            || p.base_url.contains(char::is_whitespace)
+        {
+            return Err(format!(
+                "Provider '{}' needs a unique id (a-z, 0-9, -), a name and an https:// address.",
+                p.name
+            ));
+        }
+    }
     Ok(())
+}
+/// Agents may only reference providers configured in these settings.
+pub fn validate_agent_provider(a: &Agent, settings: &Settings) -> Result<(), String> {
+    match &a.provider_id {
+        Some(id) if a.external.is_some() => Err(format!(
+            "Agent '{}' cannot use both an external service and the model provider '{id}'.",
+            a.name
+        )),
+        Some(id) if !settings.providers.iter().any(|p| &p.id == id) => Err(format!(
+            "Agent '{}' uses the model provider '{id}', which is not configured in Settings.",
+            a.name
+        )),
+        _ => Ok(()),
+    }
 }
 pub fn validate_agent(a: &Agent) -> Result<(), String> {
     assignment::validate_tags(&a.capabilities, 32)?;

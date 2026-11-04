@@ -15,3 +15,7 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+# Tests force failed checkpoint writes through the store's test hook.
+storage = { path = "../storage", features = ["test-hooks"] }
