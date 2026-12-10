@@ -3,8 +3,13 @@ name = "llm"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["engine"]
+engine = ["models/engine"]
+
 [dependencies]
 domain = { path = "../domain" }
+models = { path = "../models", default-features = false }
 tokio.workspace = true
 serde_json.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

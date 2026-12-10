@@ -133,6 +133,9 @@ pub struct Settings {
     /// Cloud model services agents may use. API keys are never stored here (OS credential store).
     #[serde(default)]
     pub providers: Vec<ModelProvider>,
+    /// Ask the user before every desktop action, not only destructive ones.
+    #[serde(default)]
+    pub confirm_desktop_actions: bool,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +174,7 @@ impl Default for Settings {
             memory_policy: MemoryPolicy::default(),
             tool_budget: default_tool_budget(),
             providers: vec![],
+            confirm_desktop_actions: false,
         }
     }
 }
@@ -200,6 +204,25 @@ pub struct Agent {
     /// User-reviewed routing labels; not tool permissions or verified abilities.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Planner (supervisor) agent: plans and delegates rather than doing worker steps.
+    /// Allowed for local and cloud model agents, not for external services.
+    #[serde(default)]
+    pub supervisor: bool,
+    /// A model imported into the built-in engine's library. When set, the agent runs
+    /// in-process on that model file instead of Ollama.
+    #[serde(default)]
+    pub local_model_id: Option<String>,
+    /// Tool groups (or single tool names) this agent may call, e.g. ["desktop"]
+    /// for every desktop tool, or ["apps", "windows", "ui", "keyboard"].
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// The agent's model accepts images (vision), so it may look at screenshots.
+    #[serde(default)]
+    pub vision: bool,
+    /// How often a task given to this agent may be redone (engine retries after
+    /// an error, and supervisor retry/reassign). None = the run's default.
+    #[serde(default)]
+    pub retry_limit: Option<u32>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryRequest {
@@ -355,6 +378,13 @@ pub struct TaskDefinition {
     pub resource_plan: Vec<String>,
     #[serde(default)]
     pub document_id: Option<String>,
+    /// What this task must do, written by the planner (supervisor) agent or the user.
+    /// Empty for older templates, which use only the task name.
+    #[serde(default)]
+    pub instructions: String,
+    /// Retry limit for this task; overrides the agent's and the run's default.
+    #[serde(default)]
+    pub retry_limit: Option<u32>,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -409,6 +439,9 @@ pub struct TaskRun {
     pub document: Option<DocumentAccess>,
     #[serde(default)]
     pub remote: Option<RemoteTask>,
+    /// Tool calls made by this task's agent (model → tool → model loop).
+    #[serde(default)]
+    pub tool_loop: Option<ToolLoop>,
 }
 /// The latest A2A step, pinned to the task's saved agent endpoint/version.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,6 +531,112 @@ pub struct Run {
     pub memory_version: u32,
     #[serde(default)]
     pub tool_calls: u64,
+    /// Present when a planner (supervisor) agent planned this run and reviews
+    /// every task result before more work starts.
+    #[serde(default)]
+    pub supervision: Option<Supervision>,
+    /// Tools available to this run's agents, pinned when the run starts.
+    #[serde(default)]
+    pub tools: Vec<ToolSpec>,
+}
+
+/// A task proposed by the planner (supervisor) agent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PlannedTask {
+    pub id: String,
+    pub name: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    /// The planner says this task must act on the PC (needs desktop tools).
+    #[serde(default)]
+    pub uses_pc: bool,
+    #[serde(default)]
+    pub retry_limit: Option<u32>,
+}
+/// A workflow suggested for one prompt; reviewed by the user before it runs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Plan {
+    pub supervisor_id: String,
+    pub summary: String,
+    pub tasks: Vec<PlannedTask>,
+    /// True when made by fixed rules (Demo mode) instead of the supervisor's model.
+    #[serde(default)]
+    pub rule_based: bool,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorAction {
+    /// Pause and ask the user a question; the answer goes back to the supervisor.
+    AskUser,
+    Continue,
+    Retry,
+    Reassign,
+    AddTask,
+    Finish,
+    Abort,
+}
+/// One decision by the supervisor after receiving task status reports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisorDecision {
+    pub at_ms: u64,
+    /// The reports it answered, e.g. "research: completed", "write: failed — timeout".
+    pub reports: Vec<String>,
+    pub action: SupervisorAction,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub rule_based: bool,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisionOutcome {
+    Finished,
+    Aborted,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Supervision {
+    /// Pinned at launch, like task agents.
+    pub supervisor: Agent,
+    /// Agents the supervisor may assign, pinned at launch.
+    pub team: Vec<Agent>,
+    pub summary: String,
+    /// Task results already reported, as "task_id#round".
+    pub reviewed: Vec<String>,
+    /// Reports carried by the review call in flight.
+    pub in_review: Vec<String>,
+    pub attempt_id: Option<String>,
+    pub decisions: Vec<SupervisorDecision>,
+    pub reviews: u32,
+    /// Times the supervisor restarted each task (retry or reassign).
+    pub rounds: std::collections::BTreeMap<String, u32>,
+    pub outcome: Option<SupervisionOutcome>,
+    pub final_answer: String,
+    pub tokens: u64,
+    pub uncertain_tokens: u64,
+    pub invalid_replies: u32,
+    pub last_error: String,
+    /// A question the supervisor asked the user; the run waits for the answer.
+    #[serde(default)]
+    pub question: Option<String>,
+    /// The user's answer, not yet reviewed by the supervisor.
+    #[serde(default)]
+    pub answer: Option<String>,
+    /// Why the supervisor's last decision could not be carried out; it must
+    /// decide again with this in mind.
+    #[serde(default)]
+    pub notice: Option<String>,
+    /// Decisions in a row that were refused or made no progress.
+    #[serde(default)]
+    pub stuck: u32,
+    /// Each task's output before its latest restart, to spot repeated results.
+    #[serde(default)]
+    pub previous_outputs: std::collections::BTreeMap<String, String>,
 }
 impl Run {
     pub fn tokens(&self) -> u64 {
@@ -524,6 +663,8 @@ pub struct Workspace {
 pub enum JobKind {
     Model,
     ReadDocument(DocumentRequest),
+    /// Execute one approved tool call (no model is called).
+    Tool(ToolCall),
 }
 #[derive(Debug, Clone)]
 pub struct Job {
@@ -537,6 +678,11 @@ pub struct Job {
     pub step: u32,
     pub settings: Settings,
     pub fail_demo: bool,
+    /// JSON Schema the reply must follow (structured replies such as plans and
+    /// supervisor decisions). Each model adapter enforces it as far as its API allows.
+    pub response_schema: Option<String>,
+    /// Image files (PNG) shown to a vision model with this turn.
+    pub images: Vec<String>,
 }
 #[derive(Debug, Clone)]
 pub struct StepResult {
@@ -551,4 +697,64 @@ pub struct HostMetrics {
     pub total_memory_mb: u64,
     pub available_memory_mb: u64,
     pub gpu: Option<f32>,
+}
+
+// ---------------------------------------------------------------- tools
+
+/// How much harm a tool call can do; decides whether a person must approve it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRisk {
+    /// Reads state only (list, read, capture).
+    Observe,
+    /// Changes state in a recoverable way (launch, focus, type, click).
+    Act,
+    /// May lose data or close/kill something (terminate, close window, delete keys).
+    Destructive,
+}
+/// A tool an agent may call. `input_schema` is a JSON Schema (as text).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    /// Capability group, e.g. "apps", "windows", "ui", "keyboard", "mouse", "screen".
+    #[serde(default)]
+    pub group: String,
+    pub description: String,
+    pub input_schema: String,
+    pub risk: ToolRisk,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallStatus {
+    /// Waiting for the user to allow or reject it.
+    AwaitingApproval,
+    /// Allowed (by policy or by the user) and queued to run.
+    Approved,
+    Rejected,
+    Succeeded,
+    Failed,
+}
+/// One tool call an agent asked for, with its result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub tool: String,
+    /// JSON object, as text.
+    pub arguments: String,
+    pub risk: ToolRisk,
+    /// The agent's stated reason for this action.
+    pub thought: String,
+    pub status: ToolCallStatus,
+    /// Tool reply (JSON text, truncated) or the reason it did not run.
+    pub result: String,
+    pub at_ms: u64,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolLoop {
+    pub calls: Vec<ToolCall>,
+    pub pending: Option<ToolCall>,
+    /// Model replies in a row that were not a usable action.
+    #[serde(default)]
+    pub invalid_replies: u32,
 }

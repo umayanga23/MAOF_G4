@@ -60,7 +60,8 @@ function Shell() {
   const queued = activeTasks.filter(t => ['ready', 'waiting'].includes(t.status)).length;
   const approvals = runs.flatMap(r => r.tasks).filter(t => t.status === 'approval').length;
   const badges: Record<string, number> = { runs: activeTasks.filter(t => !['completed', 'failed', 'cancelled'].includes(t.status)).length, approvals };
-  const current = [...NAV, SETTINGS].find(n => n.id === page) ?? NAV[0]!;
+  // Pages reached from inside other pages (no sidebar item), e.g. Agents → Add agent → Local models.
+  const current = [...NAV, SETTINGS, { id: 'models', label: 'Agents', icon: Bot }].find(n => n.id === page) ?? NAV[0]!;
 
   const navButton = (item: NavItem) => {
     const Icon = item.icon;
@@ -89,7 +90,7 @@ function Shell() {
         <header className="mx-topbar">
           <span className="mx-crumb-root">{current.label}</span>
           <span className="mx-crumb-sep" aria-hidden="true">›</span>
-          <span className="mx-crumb">{page === 'workflows' ? crumb : 'Workspace'}</span>
+          <span className="mx-crumb">{page === 'workflows' ? crumb : page === 'models' ? 'Local models' : 'Workspace'}</span>
           <div className="mx-search">
             <Search size={20} strokeWidth={1.5} />
             <input ref={search} type="search" placeholder="Search agents, tasks, workflows" aria-label="Search workflows" value={query} onChange={e => setQuery(e.target.value)} />

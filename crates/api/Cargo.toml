@@ -7,10 +7,12 @@ edition.workspace = true
 domain = { path = "../domain" }
 orchestrator = { path = "../orchestrator" }
 llm = { path = "../llm" }
+models = { path = "../models" }
 storage = { path = "../storage" }
 observability = { path = "../observability" }
 tools = { path = "../tools" }
 memory = { path = "../memory" }
+desktop = { path = "../desktop" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

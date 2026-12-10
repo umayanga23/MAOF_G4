@@ -1,0 +1,5 @@
+# llama.cpp (built by llama-cpp-sys-2 for the built-in local engine) uses
+# Windows 8+ file APIs; this include sets the Windows 10 API level under MinGW.
+# llama-cpp-sys-2 forwards CMAKE_* environment variables to CMake.
+[env]
+CMAKE_PROJECT_INCLUDE = { value = ".cargo/llama-mingw.cmake", relative = true }

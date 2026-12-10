@@ -192,6 +192,14 @@ impl Service {
         }
         if job.settings.mode == Mode::Demo {
             Duration::from_millis(job.settings.demo_delay_ms + 2000)
+        } else if matches!(job.kind, JobKind::Tool(_)) {
+            // Launching an app may wait up to 2 minutes for its window.
+            Duration::from_secs(150)
+        } else if job.agent.local_model_id.is_some()
+            || job.task_id == engine::supervisor::SUPERVISOR_TASK
+        {
+            // CPU generation of long replies (plans, final answers) is slow.
+            Duration::from_secs(600)
         } else {
             Duration::from_secs(
                 job.agent

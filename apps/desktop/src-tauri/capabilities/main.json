@@ -1,1 +1,1 @@
-{"identifier":"main", "description":"Local main window; no shell, arbitrary file or HTTP plugins.", "windows":["main"], "permissions":["core:default"]}
+{"identifier":"main", "description":"Local main window; native open-file dialog only (no shell, arbitrary file or HTTP plugins).", "windows":["main"], "permissions":["core:default","core:event:default","dialog:allow-open"]}

@@ -1,10 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import type { Settings, Snapshot, Workflow } from '../types';
+import type { Agent, Plan, Settings, Snapshot, Workflow } from '../types';
 
 /** Commands accepted by the Rust `command` handler that the React pages send. */
 export type Command =
   | { type: 'launch'; workflow_id: string; prompt: string }
+  | { type: 'launch_plan'; plan: Plan; prompt: string }
+  | { type: 'answer_supervisor'; run_id: string; answer: string }
+  | { type: 'save_agent'; agent: Agent }
   | { type: 'control'; run_id: string; action: 'pause' | 'resume' | 'stop' }
   | { type: 'approve'; run_id: string; task_id: string; allow: boolean }
   | { type: 'approve_document'; run_id: string; task_id: string; request_id: string; allow: boolean }

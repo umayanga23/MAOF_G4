@@ -389,3 +389,31 @@ fn retry_is_bounded_and_counts_a_fresh_call() {
         TaskStatus::Failed
     );
 }
+
+#[test]
+fn planner_and_builtin_model_rules() {
+    let w = launched();
+    let mut agent = w.agents[0].clone();
+    agent.supervisor = true;
+    assert!(validate_agent(&agent).is_ok(), "a local planner is allowed");
+    agent.local_model_id = Some("3f2c-model".into());
+    assert!(validate_agent(&agent).is_ok());
+    assert!(validate_agent_provider(&agent, &w.settings).is_ok());
+    agent.local_model_id = Some("../escape".into());
+    assert!(validate_agent(&agent).is_err());
+    agent.local_model_id = None;
+    agent.external = Some(ExternalAgent {
+        protocol: ExternalProtocol::HttpJson,
+        endpoint: "http://127.0.0.1:8765/run".into(),
+        timeout_seconds: 5,
+        bearer_token_env: None,
+        send_context: false,
+    });
+    assert!(validate_agent(&agent).unwrap_err().contains("planner"));
+    // Older saved agents have neither field and load as workers.
+    let mut json = serde_json::to_value(&w.agents[0]).unwrap();
+    json.as_object_mut().unwrap().remove("supervisor");
+    json.as_object_mut().unwrap().remove("local_model_id");
+    let old: Agent = serde_json::from_value(json).unwrap();
+    assert!(!old.supervisor && old.local_model_id.is_none());
+}

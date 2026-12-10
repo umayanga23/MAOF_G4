@@ -109,6 +109,7 @@ export function planFromWorkflow(workflow: Workflow, agents: Agent[], settings: 
           title: t.name,
           owner: agent?.name ?? (t.assignment === 'capabilities' ? 'Assigned automatically' : t.agent_id),
           estimate: `${kTokens(t.steps * settings.step_tokens)} tokens · ${t.steps} step${t.steps === 1 ? '' : 's'}`,
+          instructions: t.instructions?.trim() || undefined,
           chips,
           dependencies: t.dependencies,
         };
@@ -145,6 +146,11 @@ export function runView(run: Run, now: number, send: (c: import('../app/workspac
       return { key: `${t.definition.id}:doc`, title: `${t.agent.name} wants to read ${doc.request.document.name}`, detail: `${t.definition.name} · up to ${doc.request.document.bytes} bytes`, approveLabel: 'Allow this read', approve: () => decide(true), reject: () => decide(false) };
     }
     const decide = (allow: boolean) => send({ type: 'approve', run_id: run.id, task_id: t.definition.id, allow });
+    const call = t.tool_loop?.pending;
+    if (call && call.status === 'awaiting_approval') {
+      const args = call.arguments.length > 240 ? `${call.arguments.slice(0, 240)}…` : call.arguments;
+      return { key: `${t.definition.id}:tool:${call.id}`, title: `${t.agent.name} wants to ${call.tool.replace(/_/g, ' ')}${call.risk === 'destructive' ? ' (destructive)' : ''}`, detail: `${call.thought ? `“${call.thought}” · ` : ''}${args}`, approveLabel: 'Allow this action', approve: () => decide(true), reject: () => decide(false) };
+    }
     const words = t.output.trim() ? t.output.trim().split(/\s+/).length : 0;
     return { key: `${t.definition.id}:report`, title: `${t.agent.name} wants to save a report`, detail: `${t.definition.name} · ${words}-word report, saved in this run only`, approveLabel: 'Approve and save', approve: () => decide(true), reject: () => decide(false) };
   });

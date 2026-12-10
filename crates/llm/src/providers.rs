@@ -13,6 +13,11 @@ pub struct ChatRequest<'a> {
     pub system: &'a str,
     pub user: &'a str,
     pub max_tokens: u32,
+    /// JSON Schema for a structured reply. Sent as `response_format` (OpenAI-compatible)
+    /// or JSON mode (Gemini); Anthropic has no JSON mode, so it relies on the prompt.
+    pub schema: Option<Value>,
+    /// PNG images, base64-encoded, shown with the user turn (vision models).
+    pub images: &'a [String],
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct ChatReply {
@@ -54,24 +59,67 @@ fn authorize(
 
 /// Sends one bounded, non-streaming chat turn.
 pub async fn chat(p: &ModelProvider, key: &str, r: &ChatRequest<'_>) -> Result<ChatReply, String> {
-    let (url, body) = match p.kind {
-        ProviderKind::OpenAiCompatible => (
-            format!("{}/chat/completions", base(p)),
-            json!({"model": r.model, "max_tokens": r.max_tokens, "temperature": 0, "stream": false,
-                   "messages": [{"role": "system", "content": r.system}, {"role": "user", "content": r.user}]}),
-        ),
-        ProviderKind::Anthropic => (
-            format!("{}/v1/messages", base(p)),
-            json!({"model": r.model, "max_tokens": r.max_tokens, "temperature": 0, "system": r.system,
-                   "messages": [{"role": "user", "content": r.user}]}),
-        ),
-        ProviderKind::Gemini => (
-            format!("{}/v1beta/models/{}:generateContent", base(p), r.model),
-            json!({"systemInstruction": {"parts": [{"text": r.system}]},
-                   "contents": [{"role": "user", "parts": [{"text": r.user}]}],
-                   "generationConfig": {"maxOutputTokens": r.max_tokens, "temperature": 0}}),
-        ),
+    match chat_once(p, key, r, true).await {
+        // Not every OpenAI-compatible server accepts `response_format`; when it is
+        // refused as a bad request, ask again without it (the prompt still asks for JSON).
+        Err(e) if r.schema.is_some() && p.kind == ProviderKind::OpenAiCompatible && (e.contains("HTTP 400") || e.contains("HTTP 422")) => {
+            chat_once(p, key, r, false).await
+        }
+        other => other,
+    }
+}
+async fn chat_once(p: &ModelProvider, key: &str, r: &ChatRequest<'_>, structured: bool) -> Result<ChatReply, String> {
+    let schema = r.schema.as_ref().filter(|_| structured);
+    // Plain text stays a string; with images each API takes a list of parts.
+    let (url, mut body) = match p.kind {
+        ProviderKind::OpenAiCompatible => {
+            let user = if r.images.is_empty() {
+                json!(r.user)
+            } else {
+                let mut parts = vec![json!({"type": "text", "text": r.user})];
+                parts.extend(r.images.iter().map(|b| json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b}")}})));
+                json!(parts)
+            };
+            (
+                format!("{}/chat/completions", base(p)),
+                json!({"model": r.model, "max_tokens": r.max_tokens, "temperature": 0, "stream": false,
+                       "messages": [{"role": "system", "content": r.system}, {"role": "user", "content": user}]}),
+            )
+        }
+        ProviderKind::Anthropic => {
+            let user = if r.images.is_empty() {
+                json!(r.user)
+            } else {
+                let mut parts: Vec<Value> = r.images.iter().map(|b| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b}})).collect();
+                parts.push(json!({"type": "text", "text": r.user}));
+                json!(parts)
+            };
+            (
+                format!("{}/v1/messages", base(p)),
+                json!({"model": r.model, "max_tokens": r.max_tokens, "temperature": 0, "system": r.system,
+                       "messages": [{"role": "user", "content": user}]}),
+            )
+        }
+        ProviderKind::Gemini => {
+            let mut parts = vec![json!({"text": r.user})];
+            parts.extend(r.images.iter().map(|b| json!({"inline_data": {"mime_type": "image/png", "data": b}})));
+            (
+                format!("{}/v1beta/models/{}:generateContent", base(p), r.model),
+                json!({"systemInstruction": {"parts": [{"text": r.system}]},
+                       "contents": [{"role": "user", "parts": parts}],
+                       "generationConfig": {"maxOutputTokens": r.max_tokens, "temperature": 0}}),
+            )
+        }
     };
+    if let Some(schema) = schema {
+        match p.kind {
+            ProviderKind::OpenAiCompatible => {
+                body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}});
+            }
+            ProviderKind::Gemini => body["generationConfig"]["responseMimeType"] = json!("application/json"),
+            ProviderKind::Anthropic => {}
+        }
+    }
     let value = send(p, key, authorize(p, key, client()?.post(url)).json(&body)).await?;
     parse_chat(p.kind, &value)
 }
@@ -255,10 +303,12 @@ mod tests {
         }
     }
     const REQUEST: ChatRequest = ChatRequest {
+        images: &[],
         model: "m-1",
         system: "Be brief.",
         user: "Hello",
         max_tokens: 64,
+        schema: None,
     };
     const KEY: &str = "sk-fixture-secret-123";
 

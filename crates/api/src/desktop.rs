@@ -9,7 +9,7 @@ mod supervision;
 #[path = "transport.rs"]
 mod transport;
 use domain::prototype::*;
-pub use domain::prototype::{AgentDiscovery, DiscoveryRequest};
+pub use domain::prototype::{AgentDiscovery, DiscoveryRequest, Plan, PlannedTask};
 use observability::host::Monitor;
 use orchestrator::prototype as engine;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,16 @@ pub enum Command {
     Launch {
         workflow_id: String,
         prompt: String,
+    },
+    /// Starts a run from a plan the user reviewed (see `Service::suggest_plan`).
+    LaunchPlan {
+        plan: Plan,
+        prompt: String,
+    },
+    /// The user's answer to a question the supervisor asked.
+    AnswerSupervisor {
+        run_id: String,
+        answer: String,
     },
     LaunchDeadlockDemo {
         participants: usize,
@@ -175,6 +185,62 @@ impl Service {
             )
         }))
     }
+    /// Asks a planner (supervisor) agent to draft a workflow for `prompt`. Nothing
+    /// is saved or started: the user reviews the plan, then sends `LaunchPlan`.
+    /// In Demo mode a fixed-rule plan is returned and no model is called.
+    pub async fn suggest_plan(&self, supervisor_id: &str, prompt: &str) -> Result<Plan, String> {
+        let prompt = prompt.trim();
+        if prompt.is_empty() || prompt.len() > 8000 {
+            return Err("Enter a task of 1–8000 bytes.".into());
+        }
+        let workspace = self.snapshot().await.workspace;
+        let supervisor = workspace
+            .agents
+            .iter()
+            .find(|a| a.id == supervisor_id)
+            .cloned()
+            .ok_or("Choose a planner (supervisor) agent.")?;
+        if !supervisor.supervisor {
+            return Err(format!(
+                "{} is not a planner. Edit the agent and tick “Planner (supervisor) agent”.",
+                supervisor.name
+            ));
+        }
+        if supervisor.external.is_some() {
+            return Err("A planner must use a local or cloud model, not an external service.".into());
+        }
+        if workspace.settings.mode == Mode::Demo {
+            return Ok(engine::supervisor::rule_plan(&supervisor, &workspace.agents, prompt));
+        }
+        async fn ask(job: &domain::prototype::Job) -> Result<String, String> {
+            let reply = tokio::time::timeout(Duration::from_secs(600), llm::local::execute(job))
+                .await
+                .map_err(|_| "The planner took longer than 10 minutes to answer.".to_string())?;
+            match reply.error {
+                Some(error) => Err(format!("{} could not make a plan: {error}", job.agent.name)),
+                None => Ok(reply.text),
+            }
+        }
+        let down = crate::availability::unavailable(&workspace.agents, &workspace.settings).await;
+        if down.iter().any(|(id, _)| *id == supervisor.id) {
+            let why = &down.iter().find(|(id, _)| *id == supervisor.id).unwrap().1;
+            return Err(format!("{} cannot run: {why}.", supervisor.name));
+        }
+        let team = crate::availability::team(&workspace.agents, &down, &supervisor.id);
+        let goal = format!("{prompt}{}", crate::availability::note(&workspace.agents, &down));
+        let job = engine::supervisor::planning_job(&supervisor, &team, &goal, &workspace.settings);
+        let text = ask(&job).await?;
+        let workspace_agents = team;
+        match engine::supervisor::parse_plan(&text, &supervisor, &workspace_agents) {
+            Ok(plan) => Ok(plan),
+            // One repair round: the planner sees why its reply was unusable.
+            Err(error) => {
+                let text = ask(&engine::supervisor::repair_job(&job, &text, &error)).await?;
+                engine::supervisor::parse_plan(&text, &supervisor, &workspace_agents)
+                    .map_err(|e| format!("{e} (after one corrected attempt)"))
+            }
+        }
+    }
     pub async fn snapshot(&self) -> Snapshot {
         let s = self.0.lock().await;
         Snapshot {
@@ -257,7 +323,38 @@ impl Service {
                 workflow_id,
                 prompt,
             } => {
-                engine::launch(&mut next, &workflow_id, &prompt, now())?;
+                let id = engine::launch(&mut next, &workflow_id, &prompt, now())?;
+                crate::agent_tools::pin(find_run(&mut next, &id)?);
+            }
+            Command::LaunchPlan { plan, prompt } => {
+                // Agents that cannot run now are not in the supervisor's team, so it
+                // cannot plan or reassign work to them.
+                let down = if next.settings.mode == Mode::Demo {
+                    vec![]
+                } else {
+                    crate::availability::unavailable(&next.agents, &next.settings).await
+                };
+                if let Some(t) = plan.tasks.iter().find(|t| down.iter().any(|(id, _)| *id == t.agent_id)) {
+                    let (agent, why) = down.iter().find(|(id, _)| *id == t.agent_id).unwrap();
+                    let name = next.agents.iter().find(|a| &a.id == agent).map_or(agent.as_str(), |a| a.name.as_str());
+                    return Err(format!("Step '{}' is given to {name}, which cannot run: {why}. Choose another agent for it.", t.name));
+                }
+                let id = engine::supervisor::launch_plan(&mut next, &plan, &prompt, now())?;
+                let run = find_run(&mut next, &id)?;
+                if let Some(s) = run.supervision.as_mut() {
+                    let keep = crate::availability::team(&s.team, &down, &s.supervisor.id);
+                    s.team = keep;
+                }
+                crate::agent_tools::pin(run);
+                if run.settings.mode != Mode::Demo && plan.tasks.iter().any(|t| t.uses_pc) && run.tools.is_empty() {
+                    return Err(match crate::agent_tools::controller() {
+                        Err(e) => format!("This plan needs to operate the PC, but desktop control could not start: {e}"),
+                        Ok(_) => "This plan needs to operate the PC, but desktop control is turned off in its policy (\"enabled\": false).".into(),
+                    });
+                }
+            }
+            Command::AnswerSupervisor { run_id, answer } => {
+                engine::supervisor::answer(find_run(&mut next, &run_id)?, &answer, now())?;
             }
             Command::Control { run_id, action } => {
                 engine::control(find_run(&mut next, &run_id)?, &action, now())?
@@ -453,11 +550,14 @@ impl Service {
                 && s.workspace.runs.iter().any(|run| {
                     run.id == job.run_id
                         && matches!(run.status, RunStatus::Running | RunStatus::Paused)
-                        && run.tasks.iter().any(|task| {
+                        && (run.tasks.iter().any(|task| {
                             task.definition.id == job.task_id
                                 && task.agent.version == job.agent.version
                                 && task.attempt_id.as_deref() == Some(&job.attempt_id)
-                        })
+                        }) || (job.task_id == engine::supervisor::SUPERVISOR_TASK
+                            && run.supervision.as_ref().is_some_and(|s| {
+                                s.attempt_id.as_deref() == Some(&job.attempt_id)
+                            })))
                 })
         };
         if !permitted {
@@ -469,6 +569,9 @@ impl Service {
         }
         if job.settings.mode != Mode::Demo {
             may_have_called.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let JobKind::Tool(call) = &job.kind {
+            return crate::agent_tools::execute(job, call).await;
         }
         llm::local::execute(job).await
     }

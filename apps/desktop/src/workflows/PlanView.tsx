@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ArrowLeft, Clock, GitFork, Play, ShieldCheck, X } from 'lucide-react';
+import { ArrowLeft, Clock, GitFork, Play, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { useWorkspace } from '../app/workspace';
-import type { Agent, Settings, Task, Workflow } from '../types';
+import type { Agent, Plan as SupervisorPlan, Run, Settings, Snapshot, Supervision, Task, Workflow } from '../types';
 import { Canvas } from './Canvas';
 import { DEMO_PLAN, useDemoRun } from './demo';
 import { initials, kTokens, latestRun, planFromWorkflow, runView, type Plan, type RunView, type Step, type StepStatus } from './model';
@@ -18,10 +19,28 @@ export function Badge({ tone, children }: { tone: string; children: ReactNode })
   return <span className={`wf-badge tone-${tone}`}><span className="wf-dot" />{children}</span>;
 }
 
-type Props = { demo?: boolean; workflow?: Workflow; prompt: string; onBack: () => void };
+/** A plan suggested by a planner (supervisor) agent, shown as an unsaved workflow. */
+export type Supervised = { plan: SupervisorPlan; supervisor: string };
+type Props = { demo?: boolean; workflow?: Workflow; supervised?: Supervised; prompt: string; onBack: () => void };
 
-export function PlanView({ demo, workflow, prompt, onBack }: Props) {
+const ACTION_LABEL: Record<string, string> = { ask_user: 'Asked you', continue: 'Continue', retry: 'Retry', reassign: 'Reassign', add_task: 'Added a task', finish: 'Finish', abort: 'Abort' };
+
+function workflowFromPlan(s: Supervised): Workflow {
+  return {
+    id: `plan-${s.plan.supervisor_id}`,
+    name: `Planned by ${s.supervisor}`,
+    tasks: s.plan.tasks.map(t => ({
+      id: t.id, name: t.name, agent_id: t.agent_id, assignment: 'manual', required_capabilities: [], dependencies: t.dependencies,
+      steps: 1, publish_report: false, fail_once: false, release_after_ms: 0, resource_plan: [], document_id: null, instructions: t.instructions, retry_limit: t.retry_limit ?? null,
+    })),
+  };
+}
+
+export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack }: Props) {
   const { snapshot, send, busy } = useWorkspace();
+  const planned = useMemo(() => (supervised ? workflowFromPlan(supervised) : undefined), [supervised]);
+  const workflow = saved_ ?? planned;
+  const [runId, setRunId] = useState<string>();
   const [mode, setMode] = useState<'plan' | 'canvas'>('plan');
   const [draft, setDraft] = useState<Workflow | undefined>(workflow);
   const [selected, setSelected] = useState<string>();
@@ -31,14 +50,29 @@ export function PlanView({ demo, workflow, prompt, onBack }: Props) {
 
   // Pick up engine changes (e.g. the full editor) unless there are unsaved edits here.
   const saved = JSON.stringify(workflow);
-  const dirty = !!draft && JSON.stringify(draft) !== saved;
+  // A suggested plan is never saved: edits go straight into the run.
+  const dirty = !supervised && !!draft && JSON.stringify(draft) !== saved;
   useEffect(() => { if (!dirty) setDraft(workflow); }, [saved]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const settings = snapshot?.workspace.settings;
   const agents = snapshot?.workspace.agents ?? [];
-  const plan: Plan = useMemo(() => (demo || !draft || !settings ? DEMO_PLAN : planFromWorkflow(draft, agents, settings, snapshot?.workspace.documents ?? [])), [demo, draft, settings, agents, snapshot?.workspace.documents]);
-
-  const run = workflow && snapshot ? latestRun(snapshot.workspace.runs, workflow) : undefined;
+  const run: Run | undefined = supervised
+    ? snapshot?.workspace.runs.find(r => r.id === runId)
+    : workflow && snapshot ? latestRun(snapshot.workspace.runs, workflow) : undefined;
+  // While a supervised run is shown, draw its live tasks: the supervisor may reassign or add steps.
+  const shown: Workflow | undefined = supervised && run && draft
+    ? { ...draft, tasks: run.tasks.map(t => ({ ...t.definition, agent_id: t.agent.id })) }
+    : draft;
+  const plan: Plan = useMemo(() => {
+    if (demo || !shown || !settings) return DEMO_PLAN;
+    const p = planFromWorkflow(shown, agents, settings, snapshot?.workspace.documents ?? []);
+    if (!supervised) return p;
+    return {
+      ...p,
+      subtitle: supervised.plan.summary || p.subtitle,
+      trigger: { title: 'Your request', subtitle: prompt.length > 140 ? `${prompt.slice(0, 140)}…` : prompt },
+    };
+  }, [demo, shown, settings, agents, snapshot?.workspace.documents, supervised, prompt]);
   const engineRun = run ? runView(run, now, c => void send(c)) : undefined;
   const view = demo ? demoRun.view : engineRun && (engineRun.active || showRun) ? engineRun : undefined;
   useEffect(() => {
@@ -53,29 +87,66 @@ export function PlanView({ demo, workflow, prompt, onBack }: Props) {
 
   const start = async () => {
     if (demo) { demoRun.start(); return; }
+    if (supervised && draft) {
+      const before = new Set(snapshot?.workspace.runs.map(r => r.id));
+      const plan: SupervisorPlan = {
+        ...supervised.plan,
+        tasks: draft.tasks.map(t => ({ id: t.id, name: t.name, agent_id: t.agent_id, instructions: t.instructions ?? '', dependencies: t.dependencies, retry_limit: t.retry_limit ?? null, uses_pc: !!supervised.plan.tasks.find(p => p.id === t.id)?.uses_pc })),
+      };
+      if (!(await send({ type: 'launch_plan', plan, prompt }))) return;
+      const runs = await invoke<Snapshot>('snapshot').then(s => s.workspace.runs).catch(() => [] as Run[]);
+      const started = runs.filter(r => !before.has(r.id) && r.supervision).sort((a, b) => b.started_at - a.started_at)[0];
+      if (started) { setRunId(started.id); setShowRun(true); }
+      return;
+    }
     if (!workflow) return;
     if (await send({ type: 'launch', workflow_id: workflow.id, prompt: prompt.trim() || `Run the “${workflow.name}” workflow.` })) setShowRun(true);
   };
   const stop = () => (demo ? demoRun.stop() : run && void send({ type: 'control', run_id: run.id, action: 'stop' }));
   const save = () => { if (draft) void send({ type: 'save_workflow', workflow: draft }); };
   const updateTask = (id: string, change: Partial<Task>) => setDraft(d => d && { ...d, tasks: d.tasks.map(t => (t.id === id ? { ...t, ...change } : t)) });
+  // Steps the planner says must act on the PC, given to an agent that cannot.
+  const needsPc = !view && supervised && draft
+    ? draft.tasks.filter(t => supervised.plan.tasks.find(p => p.id === t.id)?.uses_pc && !agents.find(a => a.id === t.agent_id)?.tools?.length)
+    : [];
+  const allowPc = (agentId: string) => {
+    const a = agents.find(x => x.id === agentId);
+    if (a) void send({ type: 'save_agent', agent: { ...a, tools: ['desktop'] } });
+  };
 
   return (
     <div className="wf-page">
       <div className="wf-header">
         <button type="button" className="mx-icon-btn" onClick={onBack} aria-label="Back to workflows" title="Back to workflows"><ArrowLeft size={20} strokeWidth={1.5} /></button>
         <div className="wf-title">
-          <div className="wf-title-row"><h1 className="wf-h1">{plan.name}</h1><Badge tone={tone}>{label}</Badge>{plan.demo && <span className="wf-demo-tag">Demo data</span>}</div>
+          <div className="wf-title-row"><h1 className="wf-h1">{plan.name}</h1><Badge tone={tone}>{label}</Badge>{plan.demo && <span className="wf-demo-tag">Demo data</span>}{supervised?.plan.rule_based && <span className="wf-demo-tag">Demo rules · no model</span>}</div>
           <p className="wf-small">{plan.subtitle}</p>
         </div>
         <div className="wf-segmented" role="tablist" aria-label="View">
           <button type="button" role="tab" aria-selected={mode === 'plan'} onClick={() => setMode('plan')}>Plan</button>
           <button type="button" role="tab" aria-selected={mode === 'canvas'} onClick={() => setMode('canvas')}>Canvas</button>
         </div>
-        <button type="button" className="wf-btn wf-btn-outline" onClick={save} disabled={demo || !dirty || busy}>Save</button>
-        {!view && <button type="button" className="wf-btn wf-btn-primary" onClick={() => void start()} disabled={busy || plan.valid !== true || dirty} title={dirty ? 'Save your changes before running' : undefined}>Run</button>}
+        {!supervised && <button type="button" className="wf-btn wf-btn-outline" onClick={save} disabled={demo || !dirty || busy}>Save</button>}
+        {!view && <button type="button" className="wf-btn wf-btn-primary" onClick={() => void start()} disabled={busy || plan.valid !== true || dirty || (needsPc.length > 0 && settings?.mode !== 'demo')} title={dirty ? 'Save your changes before running' : needsPc.length ? 'A PC step has no agent that can operate the PC' : undefined}>Run</button>}
       </div>
 
+      {needsPc.length > 0 && settings?.mode !== 'demo' && (
+        <section className="wf-approval" role="alert">
+          <ShieldCheck size={20} strokeWidth={1.5} className="wf-approval-icon" />
+          <div className="wf-grow">
+            <strong>{needsPc.length === 1 ? 'A step needs to operate this PC' : `${needsPc.length} steps need to operate this PC`}</strong>
+            <p className="wf-small">
+              {needsPc.map(t => `“${t.name}” → ${agents.find(a => a.id === t.agent_id)?.name ?? t.agent_id}`).join(' · ')}.
+              {' '}That agent cannot use desktop tools, so it could only reply with text. Allow it, or pick another agent for the step.
+            </p>
+          </div>
+          {[...new Set(needsPc.map(t => t.agent_id))].map(id => (
+            <button key={id} type="button" className="wf-btn wf-btn-primary" disabled={busy} onClick={() => allowPc(id)}>
+              Allow {agents.find(a => a.id === id)?.name ?? 'agent'} to operate the PC
+            </button>
+          ))}
+        </section>
+      )}
       {plan.demo && <p className="wf-demo-note">Sample plan from the design. Schedules, decisions, e-mail and HTTP steps are not in the engine yet, so its run is simulated here and calls no agents.</p>}
 
       {view ? (
@@ -87,12 +158,13 @@ export function PlanView({ demo, workflow, prompt, onBack }: Props) {
               {view.active
                 ? <button type="button" className="wf-btn wf-btn-danger wf-push" onClick={stop}>Stop</button>
                 : <span className="wf-push wf-row-tight">
-                    {!demo && <button type="button" className="wf-btn wf-btn-ghost" onClick={() => setShowRun(false)}>Back to plan</button>}
+                    {!demo && <button type="button" className="wf-btn wf-btn-ghost" onClick={() => { setShowRun(false); setRunId(undefined); }}>Back to plan</button>}
                     <button type="button" className="wf-btn wf-btn-outline" onClick={() => (demo ? demoRun.start() : void start())}>Run again</button>
                   </span>}
             </div>
             <div className="wf-bar"><div className={`wf-bar-fill tone-${view.status === 'completed' ? 'completed' : view.status === 'failed' ? 'failed' : 'running'}`} style={{ width: `${Math.round(view.progress * 100)}%` }} /></div>
           </section>
+          {run?.supervision?.question && <QuestionCard run={run} busy={busy} onAnswer={answer => send({ type: 'answer_supervisor', run_id: run.id, answer })} />}
           {view.approvals.map(a => (
             <section key={a.key} className="wf-approval" role="alert">
               <ShieldCheck size={20} strokeWidth={1.5} className="wf-approval-icon" />
@@ -103,7 +175,14 @@ export function PlanView({ demo, workflow, prompt, onBack }: Props) {
           ))}
         </>
       ) : (
-        <Preflight plan={plan} lastRun={engineRun} onShowRun={() => setShowRun(true)} />
+        <Preflight plan={plan} lastRun={supervised ? undefined : engineRun} onShowRun={() => setShowRun(true)} />
+      )}
+
+      {view && run?.supervision?.final_answer && (
+        <section className="wf-card wf-answer">
+          <div className="wf-row"><Sparkles size={16} strokeWidth={1.75} /><strong>Final answer</strong><span className="wf-small">from {run.supervision.supervisor.name}</span></div>
+          <div className="wf-answer-text">{run.supervision.final_answer}</div>
+        </section>
       )}
 
       <div className="wf-body">
@@ -113,7 +192,9 @@ export function PlanView({ demo, workflow, prompt, onBack }: Props) {
             : <Canvas plan={plan} run={view} selected={view ? undefined : current?.id} onSelect={setSelected} />}
         </div>
         <aside className="wf-card wf-inspector">
-          {view ? (
+          {view && run?.supervision ? (
+            <SupervisorPanel supervision={run.supervision} run={run} log={view.log} />
+          ) : view ? (
             <>
               <h2 className="wf-inspector-head">Run log</h2>
               <div className="wf-log">{view.log.length ? view.log.map((line, i) => <p key={i}>{line}</p>) : <p>Waiting for the first event…</p>}</div>
@@ -121,7 +202,7 @@ export function PlanView({ demo, workflow, prompt, onBack }: Props) {
           ) : current ? (
             <>
               <h2 className="wf-inspector-head">Step details</h2>
-              <Inspector key={current.id} step={current} plan={plan} workflow={draft} agents={agents} settings={settings} dirty={dirty}
+              <Inspector key={current.id} step={current} plan={plan} workflow={draft} agents={agents} settings={settings} dirty={dirty} supervised={!!supervised}
                 onChange={change => updateTask(current.id, change)} onDiscard={() => setDraft(workflow)} />
             </>
           ) : <p className="wf-small wf-pad">This workflow has no steps yet.</p>}
@@ -218,9 +299,9 @@ function StepCard({ step, status, selected, onSelect }: { step: Step; status?: S
   );
 }
 
-type InspectorProps = { step: Step; plan: Plan; workflow?: Workflow; agents: Agent[]; settings?: Settings; dirty: boolean; onChange: (c: Partial<Task>) => void; onDiscard: () => void };
+type InspectorProps = { step: Step; plan: Plan; workflow?: Workflow; agents: Agent[]; settings?: Settings; dirty: boolean; supervised?: boolean; onChange: (c: Partial<Task>) => void; onDiscard: () => void };
 
-function Inspector({ step, plan, workflow, agents, settings, dirty, onChange, onDiscard }: InspectorProps) {
+function Inspector({ step, plan, workflow, agents, settings, dirty, supervised, onChange, onDiscard }: InspectorProps) {
   const task = workflow?.tasks.find(t => t.id === step.id);
   const [askFirst, setAskFirst] = useState(step.chips.some(c => c.label === 'Asks you first'));
   const nameOf = (id: string) => workflow?.tasks.find(t => t.id === id)?.name ?? id;
@@ -251,6 +332,7 @@ function Inspector({ step, plan, workflow, agents, settings, dirty, onChange, on
   }
 
   const capability = task.assignment === 'capabilities';
+  const agentOf = agents.find(a => a.id === task.agent_id);
   return (
     <div className="wf-fields">
       <label className="wf-field">Name<input value={task.name} maxLength={100} onChange={e => onChange({ name: e.target.value })} /></label>
@@ -261,7 +343,8 @@ function Inspector({ step, plan, workflow, agents, settings, dirty, onChange, on
         </select>
       </label>
       <label className="wf-field">What should it do?
-        <textarea rows={3} disabled placeholder="Per-step instructions are not stored by the engine yet. Each agent follows its own instructions and the run prompt." />
+        <textarea rows={4} maxLength={4000} value={task.instructions ?? ''} onChange={e => onChange({ instructions: e.target.value })}
+          placeholder="Optional. Sent to the agent with the run prompt; otherwise it follows its own instructions." />
       </label>
       <div className="wf-field">Gets input from
         <div className="wf-chips">
@@ -280,13 +363,20 @@ function Inspector({ step, plan, workflow, agents, settings, dirty, onChange, on
         </div>
       </div>
       <Toggle label="Ask me before this step" hint="Not per step yet: an agent's report permission decides this." checked={step.chips.some(c => c.label === 'Asks you first')} disabled onChange={() => {}} />
-      <label className="wf-field">If it fails
-        <select disabled value="ws"><option value="ws">{retryLabel(settings?.max_retries ?? 0)} (workspace setting)</option></select>
+      <label className="wf-field">Retry limit
+        <input type="number" min={0} max={10} value={task.retry_limit ?? ''} placeholder={`Agent's default${agentOf?.retry_limit != null ? ` (${agentOf.retry_limit})` : ''}`}
+          onChange={e => onChange({ retry_limit: e.target.value === '' ? null : Math.max(0, Math.min(10, Number(e.target.value))) })} />
+        <span className="wf-small">How many times this step may be redone (after an error, or when the supervisor asks). Empty uses the agent's setting.</span>
       </label>
-      <div className="wf-inspector-actions">
+      <label className="wf-field">If it fails
+        {supervised
+          ? <select disabled value="sv"><option value="sv">The supervisor decides (retry, reassign or stop)</option></select>
+          : <select disabled value="ws"><option value="ws">{retryLabel(settings?.max_retries ?? 0)} (workspace setting)</option></select>}
+      </label>
+      {!supervised && <div className="wf-inspector-actions">
         {dirty && <button type="button" className="wf-btn wf-btn-ghost" onClick={onDiscard}>Discard changes</button>}
         <button type="button" className="wf-btn wf-btn-outline wf-push" data-edit-workflow={dirty ? undefined : workflow!.id} disabled={dirty} title={dirty ? 'Save or discard your changes first' : 'Every task field, including capabilities, timing and documents'}>Open full editor</button>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -301,5 +391,86 @@ function Toggle({ label, hint, checked, disabled, onChange }: { label: string; h
       <div><strong>{label}</strong><p className="wf-small">{hint}</p></div>
       <button type="button" role="switch" aria-checked={checked} aria-label={label} className="wf-toggle" disabled={disabled} onClick={() => onChange(!checked)}><span /></button>
     </div>
+  );
+}
+
+/** What the supervisor received (status reports) and decided, newest first. */
+function SupervisorPanel({ supervision: s, run, log }: { supervision: Supervision; run: Run; log: string[] }) {
+  const name = (id: string | null) => (id ? s.team.find(a => a.id === id)?.name ?? id : '');
+  return (
+    <>
+      <h2 className="wf-inspector-head">Supervisor · {s.supervisor.name}</h2>
+      <div className="wf-sv">
+        <p className="wf-small">
+          {s.attempt_id ? 'Reviewing the latest results…' : s.outcome ? (s.outcome === 'finished' ? 'Finished the run.' : 'Stopped the run.') : 'Waiting for the next result.'}
+          {' '}{s.reviews} review{s.reviews === 1 ? '' : 's'}{s.tokens ? ` · ${s.tokens} tokens` : ''}
+        </p>
+        {s.last_error && <p className="wf-sv-error">Last supervisor error: {s.last_error}</p>}
+        {[...s.decisions].reverse().map((d, i) => (
+          <div key={i} className={`wf-sv-decision tone-${d.action === 'abort' ? 'failed' : d.action === 'finish' ? 'completed' : d.action === 'continue' ? 'idle' : 'paused'}`}>
+            <div className="wf-row-tight">
+              <strong>{ACTION_LABEL[d.action] ?? d.action}</strong>
+              {d.task_id && <span className="wf-chip">{run.tasks.find(t => t.definition.id === d.task_id)?.definition.name ?? d.task_id}</span>}
+              {d.agent_id && <span className="wf-small">→ {name(d.agent_id)}</span>}
+              {d.rule_based && <span className="wf-chip">fixed rule</span>}
+            </div>
+            {d.reports.length > 0 && <p className="wf-small">Reports: {d.reports.join(' · ')}</p>}
+            <p>{d.reason}</p>
+          </div>
+        ))}
+        {!s.decisions.length && <p className="wf-small">No results yet. Each finished or failed step is reported to the supervisor, which decides what happens next.</p>}
+        {run.tasks.some(t => t.tool_loop?.calls.length || t.tool_loop?.pending) && (
+          <details className="wf-sv-outputs" open>
+            <summary>PC actions</summary>
+            {run.tasks.filter(t => t.tool_loop?.calls.length || t.tool_loop?.pending).map(t => (
+              <div key={t.definition.id} className="wf-tools">
+                <strong>{t.definition.name}</strong><span className="wf-small"> · {t.agent.name}</span>
+                {[...(t.tool_loop?.calls ?? []), ...(t.tool_loop?.pending ? [t.tool_loop.pending] : [])].map((c, n) => (
+                  <details key={c.id + n} className={`wf-tool tone-${TOOL_TONE[c.status]}`}>
+                    <summary><span className="wf-chip">{TOOL_LABEL[c.status]}</span> <code>{c.tool}</code> {c.thought && <span className="wf-small">— {c.thought}</span>}</summary>
+                    <pre>{c.arguments}</pre>
+                    {c.result && <pre>{c.result}</pre>}
+                  </details>
+                ))}
+              </div>
+            ))}
+          </details>
+        )}
+        {run.tasks.some(t => t.output) && (
+          <details className="wf-sv-outputs">
+            <summary>Step outputs</summary>
+            {run.tasks.filter(t => t.output).map(t => (
+              <div key={t.definition.id}><strong>{t.definition.name}</strong><span className="wf-small"> · {t.agent.name}</span><pre>{t.output}</pre></div>
+            ))}
+          </details>
+        )}
+        <details className="wf-sv-outputs">
+          <summary>Run log</summary>
+          <div className="wf-log">{log.map((line, i) => <p key={i}>{line}</p>)}</div>
+        </details>
+      </div>
+    </>
+  );
+}
+
+const TOOL_LABEL: Record<string, string> = { awaiting_approval: 'Needs you', approved: 'Running', rejected: 'Rejected', succeeded: 'Done', failed: 'Failed' };
+const TOOL_TONE: Record<string, string> = { awaiting_approval: 'paused', approved: 'running', rejected: 'idle', succeeded: 'completed', failed: 'failed' };
+
+/** The supervisor paused the run to ask the user something. */
+function QuestionCard({ run, busy, onAnswer }: { run: Run; busy: boolean; onAnswer: (answer: string) => void }) {
+  const [text, setText] = useState('');
+  const submit = () => { if (text.trim()) { onAnswer(text.trim()); setText(''); } };
+  return (
+    <section className="wf-approval wf-question" role="alert">
+      <Sparkles size={20} strokeWidth={1.5} className="wf-approval-icon" />
+      <div className="wf-grow">
+        <strong>{run.supervision!.supervisor.name} needs your decision</strong>
+        <p>{run.supervision!.question}</p>
+        <div className="wf-row-tight">
+          <input className="wf-input wf-grow" value={text} maxLength={4000} placeholder="Your answer…" onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') submit(); }} />
+          <button type="button" className="wf-btn wf-btn-primary" onClick={submit} disabled={busy || !text.trim()}>Send answer</button>
+        </div>
+      </div>
+    </section>
   );
 }

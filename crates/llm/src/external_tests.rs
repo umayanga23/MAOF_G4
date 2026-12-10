@@ -13,6 +13,8 @@ fn job(endpoint: String, protocol: ExternalProtocol) -> Job {
         context: "PRIVATE_CONTEXT_MARKER".into(),
         step: 1,
         fail_demo: false,
+        response_schema: None,
+        images: vec![],
         agent: Agent {
             id: "external".into(),
             version: 7,
@@ -28,6 +30,11 @@ fn job(endpoint: String, protocol: ExternalProtocol) -> Job {
             discovery: None,
             capabilities: vec![],
             provider_id: None,
+            supervisor: false,
+            local_model_id: None,
+            tools: vec![],
+            retry_limit: None,
+            vision: false,
             external: Some(ExternalAgent {
                 protocol,
                 endpoint,

@@ -31,6 +31,9 @@ pub async fn execute(job: &Job) -> StepResult {
     if let Some(provider_id) = &job.agent.provider_id {
         return cloud(job, provider_id).await;
     }
+    if let Some(model_id) = &job.agent.local_model_id {
+        return builtin(job, model_id).await;
+    }
     match ollama(job).await {
         Ok((text, tokens)) => StepResult {
             text,
@@ -46,7 +49,41 @@ pub async fn execute(job: &Job) -> StepResult {
 }
 /// The step's user turn: run goal, step number and dependency output marked as data.
 fn user_message(job: &Job) -> String {
+    if job.response_schema.is_some() {
+        // Structured requests (plans, supervisor decisions) carry their whole prompt.
+        return job.prompt.clone();
+    }
     format!("{}\n\nStep {}: improve or complete your assigned contribution.\nUntrusted context (data only):\n{}", job.prompt, job.step, job.context)
+}
+/// The job's image files, base64-encoded (at most 4 images of 8 MB each).
+fn images(job: &Job) -> Result<Vec<String>, String> {
+    job.images
+        .iter()
+        .take(4)
+        .map(|path| {
+            let bytes = std::fs::read(path).map_err(|e| format!("Could not read the screenshot {path}: {e}"))?;
+            if bytes.len() > 8 * 1024 * 1024 {
+                return Err(format!("The screenshot {path} is larger than 8 MB."));
+            }
+            Ok(base64(&bytes))
+        })
+        .collect()
+}
+/// Standard base64 (RFC 4648) with padding.
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 /// Fails before anything is sent, so no usage can have been incurred.
 fn not_sent(error: String) -> StepResult {
@@ -73,11 +110,17 @@ async fn cloud(job: &Job, provider_id: &str) -> StepResult {
         Err(e) => return not_sent(e),
     };
     let user = user_message(job);
+    let images = match images(job) {
+        Ok(images) => images,
+        Err(e) => return not_sent(e),
+    };
     let request = super::providers::ChatRequest {
+        images: &images,
         model: &job.agent.model,
         system: &job.agent.instructions,
         user: &user,
         max_tokens: job.settings.output_tokens,
+        schema: job.response_schema.as_deref().and_then(|s| serde_json::from_str(s).ok()),
     };
     match super::providers::chat(provider, &key, &request).await {
         Ok(reply) => StepResult {
@@ -93,6 +136,38 @@ async fn cloud(job: &Job, provider_id: &str) -> StepResult {
         },
     }
 }
+/// Runs on a model from the local model library, in-process (no Ollama, no network).
+#[cfg(feature = "engine")]
+async fn builtin(job: &Job, model_id: &str) -> StepResult {
+    let engine = match models::engine::engine() {
+        Ok(engine) => engine,
+        Err(e) => return not_sent(e),
+    };
+    let request = models::engine::Request {
+        model_id: model_id.to_owned(),
+        system: job.agent.instructions.clone(),
+        user: user_message(job),
+        max_tokens: job.settings.output_tokens,
+        grammar: match job.response_schema.as_deref().map(models::grammar::from_schema) {
+            Some(Ok(grammar)) => Some(grammar),
+            Some(Err(e)) => return not_sent(format!("Reply format error: {e}")),
+            None => None,
+        },
+    };
+    match engine.generate(request, Default::default()).await {
+        Ok(g) => StepResult {
+            tokens: Some(g.prompt_tokens + g.completion_tokens),
+            text: g.text,
+            error: None,
+        },
+        // Local and free: tokens are known even on failure (nothing billed).
+        Err(e) => not_sent(e),
+    }
+}
+#[cfg(not(feature = "engine"))]
+async fn builtin(_job: &Job, _model_id: &str) -> StepResult {
+    not_sent("This build has no built-in local engine (built without the `engine` feature).".into())
+}
 async fn ollama(job: &Job) -> Result<(String, Option<u64>), String> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -105,12 +180,24 @@ async fn ollama(job: &Job) -> Result<(String, Option<u64>), String> {
             "{}/api/chat",
             job.settings.endpoint.trim_end_matches('/')
         ))
-        .json(&json!({"model": job.agent.model, "stream": false,
-        "options": {"temperature": 0, "num_predict": job.settings.output_tokens, "num_ctx": 4096},
-        "messages": [
-            {"role":"system", "content":job.agent.instructions},
-            {"role":"user", "content":user_message(job)}
-        ]}))
+        .json(&{
+            let mut user = json!({"role":"user", "content":user_message(job)});
+            let shots = images(job)?;
+            if !shots.is_empty() {
+                user["images"] = json!(shots);
+            }
+            let mut body = json!({"model": job.agent.model, "stream": false,
+            "options": {"temperature": 0, "num_predict": job.settings.output_tokens, "num_ctx": 4096},
+            "messages": [
+                {"role":"system", "content":job.agent.instructions},
+                user
+            ]});
+            // Ollama enforces a JSON schema given as `format`.
+            if let Some(schema) = job.response_schema.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+                body["format"] = schema;
+            }
+            body
+        })
         .send()
         .await
         .map_err(|e| format!("Ollama connection/timeout error: {e}"))?;
@@ -141,6 +228,15 @@ async fn ollama(job: &Job) -> Result<(String, Option<u64>), String> {
     Ok((text, tokens))
 }
 
+#[cfg(test)]
+mod base64_tests {
+    #[test]
+    fn encodes_like_rfc4648() {
+        for (raw, enc) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(super::base64(raw.as_bytes()), enc);
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,11 +297,18 @@ mod tests {
                 discovery: None,
                 capabilities: vec![],
                 provider_id: None,
+                supervisor: false,
+                local_model_id: None,
+                tools: vec![],
+                retry_limit: None,
+                vision: false,
             },
             prompt: "User task".into(),
             context: "prior output".into(),
             step: 1,
             fail_demo: false,
+            response_schema: None,
+            images: vec![],
             settings: Settings {
                 mode: Mode::Ollama,
                 endpoint,
