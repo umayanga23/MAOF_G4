@@ -11,9 +11,10 @@ members = [
     "crates/observability",
     "crates/models",
     "crates/desktop",
+    "crates/mcp", "crates/knowledge",
     "apps/desktop/src-tauri",
 ]
-default-members = ["crates/domain", "crates/orchestrator", "crates/api", "crates/llm", "crates/tools", "crates/memory", "crates/storage", "crates/observability", "crates/models", "crates/desktop"]
+default-members = ["crates/domain", "crates/orchestrator", "crates/api", "crates/llm", "crates/tools", "crates/memory", "crates/storage", "crates/observability", "crates/models", "crates/desktop", "crates/mcp", "crates/knowledge"]
 
 [workspace.package]
 version = "0.1.0"

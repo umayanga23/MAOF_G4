@@ -24,6 +24,7 @@ fn plan_two(w: &Workspace) -> Plan {
             PlannedTask { id: "write".into(), name: "Write".into(), agent_id: a[2].id.clone(), instructions: "Write it up".into(), dependencies: vec!["research".into()], ..Default::default() },
         ],
         rule_based: false,
+        missing_tools: vec![],
     }
 }
 
@@ -34,12 +35,12 @@ fn parses_and_repairs_a_model_plan() {
         "Sure! Here is the plan:\n```json\n{{\"summary\":\"Split it\",\"tasks\":[{{\"id\":\"Step One\",\"name\":\"Gather\",\"agent_id\":\"{}\",\"instructions\":\"collect\",\"depends_on\":[]}},{{\"id\":\"2\",\"name\":\"Report\",\"agent_id\":\"nobody\",\"instructions\":\"write\",\"depends_on\":[\"Step One\",\"2\",\"ghost\"],}}]}}\n```",
         w.agents[1].id
     );
-    let plan = parse_plan(&reply, &w.agents[0], &w.agents).unwrap();
+    let plan = parse_plan(&reply, &w.agents[0], &w.agents, &[]).unwrap();
     assert_eq!(plan.tasks.len(), 2);
     assert_eq!(plan.tasks[0].id, "step-one");
     assert_eq!(plan.tasks[1].agent_id, w.agents[0].id, "unknown agent goes to the supervisor");
     assert_eq!(plan.tasks[1].dependencies, vec!["step-one".to_string()], "names mapped, self/unknown dropped");
-    assert!(parse_plan("I cannot help", &w.agents[0], &w.agents).unwrap_err().contains("not a JSON plan"));
+    assert!(parse_plan("I cannot help", &w.agents[0], &w.agents, &[]).unwrap_err().contains("not a JSON plan"));
 }
 
 #[test]
@@ -203,6 +204,7 @@ fn one_task(w: &Workspace, retry_limit: Option<u32>) -> Plan {
         summary: "One step.".into(),
         tasks: vec![PlannedTask { id: "t1".into(), name: "Do it".into(), agent_id: w.agents[1].id.clone(), instructions: "x".into(), retry_limit, ..Default::default() }],
         rule_based: false,
+        missing_tools: vec![],
     }
 }
 fn review(run: &mut Run, at: u64, reply: &str) -> Job {
@@ -222,7 +224,7 @@ fn a_pc_step_needs_an_agent_with_desktop_tools() {
     assert!(e.contains("must act on this PC") && e.contains("cannot use desktop tools"), "{e}");
     w.agents[1].tools = vec!["desktop".into()];
     launch_plan(&mut w, &plan, "open an app", 0).unwrap();
-    assert!(plan_schema(&w.agents).contains("uses_pc"));
+    assert!(plan_schema(&w.agents, &[]).contains(r#"["none","pc"]"#));
 }
 
 #[test]
@@ -298,4 +300,143 @@ fn the_same_error_twice_is_not_retried_again() {
     let job = review(run, 7, RETRY);
     assert!(job.prompt.contains("same result as the previous attempt"), "{}", job.prompt);
     assert!(run.supervision.as_ref().unwrap().notice.as_deref().unwrap().contains("same result"));
+}
+
+fn mail_team() -> Workspace {
+    let mut w = workspace(Mode::Ollama);
+    w.agents[1].tools = vec!["desktop".into()];
+    w.agents[2].tools = vec!["mcp:gmail".into()];
+    w
+}
+
+#[test]
+fn the_planner_sees_tools_and_steps_go_to_an_agent_that_has_them() {
+    let w = mail_team();
+    let notes = std::collections::BTreeMap::from([
+        ("mcp:gmail".to_string(), "Gmail: read and send mail".to_string()),
+        ("mcp:browser".to_string(), "Browser: open pages".to_string()),
+    ]);
+    let job = planning_job(&w.agents[0], &w.agents, &notes, "mail my notes", &w.settings);
+    assert!(job.prompt.contains(r#"has tool "gmail" (Gmail: read and send mail)"#), "{}", job.prompt);
+    assert!(job.prompt.contains("no member has yet") && job.prompt.contains("tool \"browser\" (Browser: open pages)"), "{}", job.prompt);
+    assert_eq!(job.prompt.matches("can operate this PC").count(), 1, "{}", job.prompt);
+    assert!(job.response_schema.as_ref().unwrap().contains(r#"["none","pc","gmail","browser"]"#));
+
+    // The planner picked an agent without the tool; the step moves to the one that has it.
+    let reply = format!(
+        r#"{{"summary":"s","online_services":["WhatsApp","gmail tool","none","whatsapp"],"tasks":[
+        {{"id":"w","name":"Write","agent_id":"{0}","tool":"none","instructions":"x","depends_on":[]}},
+        {{"id":"m","name":"Mail it","agent_id":"{0}","tool":"gmail","instructions":"y","depends_on":["w"]}},
+        {{"id":"p","name":"Open an app","agent_id":"{0}","tool":"pc","instructions":"z","depends_on":[]}}]}}"#,
+        w.agents[1].id
+    );
+    let plan = parse_plan(&reply, &w.agents[0], &w.agents, &[]).unwrap();
+    assert_eq!(plan.missing_tools, ["whatsapp"]);
+    assert_eq!((plan.tasks[0].uses_pc, plan.tasks[0].tool.clone()), (false, None));
+    assert_eq!((plan.tasks[1].agent_id.as_str(), plan.tasks[1].tool.as_deref()), (w.agents[2].id.as_str(), Some("mcp:gmail")));
+    assert_eq!((plan.tasks[2].uses_pc, plan.tasks[2].tool.clone()), (true, None));
+}
+
+#[test]
+fn a_step_never_runs_with_an_agent_that_lacks_its_tool() {
+    let mut w = mail_team();
+    let mut plan = one_task(&w, None);
+    plan.tasks[0].uses_pc = true;
+    plan.tasks[0].tool = Some("mcp:gmail".into());
+    let e = launch_plan(&mut w, &plan, "send mail", 0).unwrap_err();
+    assert!(e.contains("\"gmail\"") && e.contains("has not been given it"), "{e}");
+    // A third-party tool is not permission to operate the PC.
+    let mut plan = one_task(&w, None);
+    plan.tasks[0].uses_pc = true;
+    plan.tasks[0].agent_id = w.agents[2].id.clone();
+    assert!(launch_plan(&mut w, &plan, "open an app", 0).unwrap_err().contains("must act on this PC"));
+}
+
+#[test]
+fn a_tool_step_shows_only_its_tools_and_is_not_moved_to_an_agent_without_them() {
+    let mut w = mail_team();
+    w.agents[2].tools.push("desktop".into());
+    let spec = |name: &str, group: &str| ToolSpec { name: name.into(), group: group.into(), description: "Does it.".into(), input_schema: r#"{"type":"object","properties":{}}"#.into(), risk: ToolRisk::Observe };
+    let mut plan = one_task(&w, None);
+    plan.tasks[0].uses_pc = true;
+    plan.tasks[0].tool = Some("mcp:gmail".into());
+    plan.tasks[0].agent_id = w.agents[2].id.clone();
+    launch_plan(&mut w, &plan, "read mail", 0).unwrap();
+    let run = &mut w.runs[0];
+    run.tools = vec![spec("launch_app", "apps"), spec("gmail__search", "mcp:gmail"), spec("other__x", "mcp:other")];
+    let names = |v: Vec<&ToolSpec>| v.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(super::agent_tools::allowed(run, &run.tasks[0].agent)), ["launch_app", "gmail__search"]);
+    assert_eq!(names(super::agent_tools::for_task(run, &run.tasks[0].definition, &run.tasks[0].agent)), ["gmail__search"]);
+    let job = dispatch(run, None, 1).into_iter().next().unwrap();
+    assert!(job.prompt.contains("gmail__search") && !job.prompt.contains("launch_app"), "{}", job.prompt);
+    complete(run, &job, ok(r#"{"thought":"t","action":"fail","reason":"signed out"}"#), 2);
+    let mut at = 3;
+    while run.tasks[0].status != TaskStatus::Failed && at < 20 {
+        for j in dispatch(run, None, at) {
+            complete(run, &j, ok(r#"{"thought":"t","action":"fail","reason":"signed out"}"#), at + 1);
+        }
+        at += 2;
+    }
+    let other = run.supervision.as_ref().unwrap().team[1].id.clone();
+    review(run, at, &format!(r#"{{"actions":[{{"action":"reassign","task_id":"t1","agent_id":"{other}","reason":"try"}}]}}"#));
+    let last = run.supervision.as_ref().unwrap().decisions.last().unwrap().reason.clone();
+    assert!(last.contains("does not have the tools this step needs"), "{last}");
+}
+
+#[test]
+fn a_long_list_of_outside_tools_is_shortened_but_none_is_dropped() {
+    let props: serde_json::Map<String, serde_json::Value> = ["target", "a", "b"].iter().map(|n| (n.to_string(), if *n == "target" { serde_json::json!({"type": "string", "description": "words ".repeat(30)}) } else { serde_json::json!({"anyOf": [{"type": "string"}, {"type": "null"}], "description": "words ".repeat(30)}) })).collect();
+    let schema = serde_json::json!({"type": "object", "properties": props, "required": ["target"], "x-agent-required": ["target", "a", "b"]}).to_string();
+    let make = |n: usize| (0..n).map(|i| ToolSpec { name: format!("web__do_{i}"), group: "mcp:web".into(), description: "Does something useful on the page. More.".into(), input_schema: schema.clone(), risk: ToolRisk::Act }).collect::<Vec<_>>();
+    let few = make(3);
+    assert!(super::agent_tools::tool_list(&few.iter().collect::<Vec<_>>()).contains("a or null: words"));
+    let many = make(25);
+    let list = super::agent_tools::tool_list(&many.iter().collect::<Vec<_>>());
+    assert!(list.len() <= 3200, "{}", list.len());
+    assert!((0..25).all(|i| list.contains(&format!("web__do_{i}(target"))), "{list}");
+}
+
+#[test]
+fn a_step_can_be_planned_with_an_installed_tool_nobody_has_yet() {
+    let mut w = mail_team();
+    let reply = format!(
+        r#"{{"summary":"s","online_services":["web search"],"tasks":[{{"id":"n","name":"Find news","agent_id":"{}","tool":"web-search","instructions":"x","depends_on":[]}}]}}"#,
+        w.agents[1].id
+    );
+    let plan = parse_plan(&reply, &w.agents[0], &w.agents, &["mcp:web-search".into()]).unwrap();
+    assert_eq!((plan.tasks[0].agent_id.as_str(), plan.tasks[0].tool.as_deref()), (w.agents[1].id.as_str(), Some("mcp:web-search")));
+    assert!(plan.missing_tools.is_empty(), "{:?}", plan.missing_tools);
+    // It does not run until the user gives the agent the tool.
+    assert!(launch_plan(&mut w, &plan, "news", 0).unwrap_err().contains("has not been given it"));
+    w.agents[1].tools.push("mcp:web-search".into());
+    assert!(launch_plan(&mut w, &plan, "news", 0).is_ok());
+}
+
+#[test]
+fn the_final_answer_names_what_was_looked_at() {
+    let mut w = workspace(Mode::Ollama);
+    w.agents[1].tools = vec!["mcp:web-search".into(), "mcp:other".into()];
+    let mut plan = one_task(&w, None);
+    plan.tasks[0].uses_pc = true;
+    plan.tasks[0].tool = Some("mcp:web-search".into());
+    plan.tasks[0].agent_id = w.agents[1].id.clone();
+    launch_plan(&mut w, &plan, "news", 0).unwrap();
+    let run = &mut w.runs[0];
+    let spec = |name: &str| ToolSpec { name: name.into(), group: "mcp:web-search".into(), description: "Looks.".into(), input_schema: r#"{"type":"object","properties":{}}"#.into(), risk: ToolRisk::Observe };
+    run.tools = vec![spec("web-search__search"), spec("web-search__read_page")];
+    let mut at = 1;
+    let mut step = |run: &mut Run, reply: &str| {
+        let job = dispatch(run, None, at).into_iter().next().unwrap();
+        complete(run, &job, ok(reply), at + 1);
+        at += 2;
+    };
+    step(run, r#"{"thought":"t","action":"web-search__search","arguments":{}}"#);
+    step(run, r#"{"success":true,"sources":["A: https://a.example/","B: https://b.example/"]}"#);
+    assert_eq!(super::agent_tools::sources(run.tasks.iter()).len(), 0, "the step is not finished");
+    step(run, r#"{"thought":"t","action":"web-search__read_page","arguments":{}}"#);
+    step(run, r#"{"success":true,"opened":true,"sources":["A (2026-12-01): https://a.example/"]}"#);
+    step(run, r#"{"thought":"t","action":"finish","result":"It rained."}"#);
+    assert_eq!(run.tasks[0].output, "It rained.", "the next step gets only the result");
+    review(run, 40, r#"{"actions":[{"action":"finish","answer":"It rained.","reason":"done"}]}"#);
+    assert_eq!(run.supervision.as_ref().unwrap().final_answer, "It rained.\n\nSources looked at:\n- A (2026-12-01): https://a.example/");
 }

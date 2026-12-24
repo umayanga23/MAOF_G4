@@ -1,0 +1,22 @@
+/* Knowledge page. Rows and buttons come from settings/providers.css, the page and agent ticks from tools/tools.css. */
+.kn-head{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.kn-buttons{display:flex;flex-wrap:wrap;gap:8px;margin-left:auto}
+.kn-progress{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--text-secondary)}
+.kn-progress span{overflow-wrap:anywhere}
+.kn-progress progress{flex:0 0 180px;height:6px;accent-color:var(--brand-primary)}
+.kn-problems{font-size:12px;line-height:18px;color:var(--text-secondary)}
+.kn-problems summary{cursor:pointer}
+.kn-problems ul{max-height:180px;margin:6px 0 0;padding:0;overflow:auto;list-style:none}
+.kn-web{display:flex;flex-direction:column;gap:12px;padding:16px;border:1px solid var(--border-default);border-radius:var(--radius-panel);background:var(--bg-surface)}
+.kn-services{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.kn-services label{display:flex;gap:10px;padding:12px;border:1px solid var(--border-default);border-radius:var(--radius-input);cursor:pointer}
+.kn-services label:has(:checked){border-color:var(--brand-primary);background:color-mix(in srgb,var(--brand-primary) 8%,transparent)}
+.kn-services input{flex:none;margin-top:3px}
+.kn-services span{display:flex;flex-direction:column;gap:3px;font-size:13px}
+.kn-services small{font-size:12px;line-height:17px;color:var(--text-secondary)}
+.kn-services em{margin-left:8px;font-size:11px;font-style:normal;font-weight:500;color:var(--brand-primary)}
+.kn-try{display:flex;flex-direction:column;gap:10px}
+.kn-hits{display:flex;flex-direction:column;gap:8px;margin:0;padding:0;list-style:none}
+.kn-hits li{padding:12px 14px;border:1px solid var(--border-default);border-radius:var(--radius-input);background:var(--bg-surface);font-size:13px}
+.kn-hits small{margin-left:8px;color:var(--text-secondary)}
+.kn-hits p{margin:6px 0 0;line-height:19px;white-space:pre-wrap;overflow-wrap:anywhere}

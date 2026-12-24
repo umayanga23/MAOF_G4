@@ -14,7 +14,7 @@
 //! * **Physical-core threads** and a one-generation-at-a-time gate on CPU:
 //!   llama.cpp is memory-bandwidth bound, and two generations fighting over the
 //!   same cores are slower in total than running them back to back.
-//! * Generation runs on a blocking thread, never on the async scheduler.
+//! * Generation runs on its own large-stack thread, never on the async scheduler.
 use crate::library::{self, LocalModel};
 use crate::system;
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -34,6 +34,9 @@ use tokio::sync::Semaphore;
 /// RAM always left for Windows and other programs.
 const RESERVE: u64 = 1536 * 1024 * 1024;
 const BATCH: usize = 512;
+/// llama.cpp's tokenizer and grammar code can recurse deeply; only pages that
+/// are used take memory.
+const GENERATION_STACK: usize = 64 * 1024 * 1024;
 
 struct Loaded {
     model: Arc<LlamaModel>,
@@ -88,6 +91,8 @@ pub struct Request {
 #[derive(Debug, Clone, Serialize)]
 pub struct Generation {
     pub text: String,
+    /// False when the reply was cut off at the token limit.
+    pub complete: bool,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     /// Time spent loading the model for this call (0 when it was already in RAM).
@@ -224,12 +229,29 @@ impl Engine {
         }
     }
 
-    /// One chat turn. Waits its turn at the CPU gate, then runs on a blocking thread.
+    /// One chat turn. Waits its turn at the CPU gate, then runs on its own thread.
+    /// If the caller gives up (timeout, stop), generation is cancelled, and the
+    /// gate stays closed until it has really ended.
     pub async fn generate(&'static self, request: Request, cancel: Arc<AtomicBool>) -> Result<Generation, String> {
-        let _permit = self.gate.acquire().await.map_err(|_| "The local engine is shutting down.")?;
-        tokio::task::spawn_blocking(move || self.generate_blocking(&request, &cancel))
-            .await
-            .map_err(|_| "The local engine stopped unexpectedly during generation.".to_string())?
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let permit = self.gate.acquire().await.map_err(|_| "The local engine is shutting down.")?;
+        let _guard = CancelOnDrop(cancel.clone());
+        let (done, result) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("local-model".into())
+            .stack_size(GENERATION_STACK)
+            .spawn(move || {
+                let _permit = permit;
+                let _awake = system::KeepAwake::new();
+                let _ = done.send(self.generate_blocking(&request, &cancel));
+            })
+            .map_err(|e| format!("Could not start the local engine thread: {e}"))?;
+        result.await.map_err(|_| "The local engine stopped unexpectedly during generation.".to_string())?
     }
 
     fn generate_blocking(&self, request: &Request, cancel: &AtomicBool) -> Result<Generation, String> {
@@ -327,7 +349,11 @@ impl Engine {
         if let Some(l) = self.loaded.lock().unwrap().get_mut(&request.model_id) {
             l.last_used = Instant::now();
         }
-        let text = String::from_utf8_lossy(&out).trim().to_owned();
+        let raw = String::from_utf8_lossy(&out);
+        // A constrained reply has no thinking section (and may quote the tag).
+        let text = if enforce { Some(raw.trim()) } else { answer_only(&raw) }
+            .ok_or_else(|| format!("'{}' used its whole {max_new}-token reply thinking and gave no answer.", spec.name))?
+            .to_owned();
         if enforce && !ended {
             return Err(format!(
                 "The structured reply reached the {max_new}-token limit before it was complete. Raise the context size of '{}' on the Models page, or ask for a shorter result.",
@@ -338,6 +364,7 @@ impl Engine {
             return Err("The local model returned no text.".into());
         }
         Ok(Generation {
+            complete: ended,
             text,
             prompt_tokens: tokens.len() as u64,
             completion_tokens: generated,
@@ -351,14 +378,53 @@ impl Engine {
 
 /// Uses the model's own chat template; falls back to a plain format for base models.
 fn chat_prompt(model: &LlamaModel, system: &str, user: &str) -> String {
-    let templated = model.chat_template(None).ok().and_then(|template| {
+    let template = model.chat_template(None).ok();
+    let thinks = template.as_ref().and_then(|t| t.to_string().ok()).is_some_and(|t| t.contains("</think>"));
+    let templated = template.and_then(|template| {
         let messages = [
             LlamaChatMessage::new("system".into(), system.into()).ok()?,
             LlamaChatMessage::new("user".into(), user.into()).ok()?,
         ];
         model.apply_chat_template(&template, &messages, true).ok()
     });
-    templated.unwrap_or_else(|| format!("{system}\n\nUser: {user}\nAssistant:"))
+    let prompt = templated.unwrap_or_else(|| format!("{system}\n\nUser: {user}\nAssistant:"));
+    if thinks { skip_thinking(prompt) } else { prompt }
+}
+
+/// Reasoning models write a long hidden "thinking" section first, which uses up
+/// the reply on a CPU. Their templates turn it off with an empty section.
+fn skip_thinking(prompt: String) -> String {
+    let p = prompt.trim_end();
+    if p.ends_with("</think>") {
+        prompt
+    } else if p.ends_with("<think>") {
+        format!("{p}\n\n</think>\n\n")
+    } else {
+        format!("{prompt}<think>\n\n</think>\n\n")
+    }
+}
+
+/// The answer without any thinking section. None = the reply ended while the
+/// model was still thinking, so there is no answer.
+pub fn answer_only(text: &str) -> Option<&str> {
+    match text.rsplit_once("</think>") {
+        Some((_, answer)) => Some(answer.trim()),
+        None if text.trim_start().starts_with("<think>") => None,
+        None => Some(text.trim()),
+    }
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::*;
+    #[test]
+    fn thinking_is_turned_off_and_never_returned() {
+        assert!(skip_thinking("<|im_start|>assistant\n".into()).ends_with("assistant\n<think>\n\n</think>\n\n"));
+        assert_eq!(skip_thinking("a<think>\n".into()), "a<think>\n\n</think>\n\n");
+        assert_eq!(answer_only("<think>plan</think>\n\nTrees grow."), Some("Trees grow."));
+        assert_eq!(answer_only("Trees grow."), Some("Trees grow."));
+        assert_eq!(answer_only("<think> still going"), None);
+    }
 }
 
 /// Pre-reads a model file sequentially in large blocks so its pages are in the

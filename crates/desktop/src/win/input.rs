@@ -89,11 +89,16 @@ pub fn shortcut(spec: &str) -> Result<(), ToolError> {
     if chords.is_empty() {
         return Err(ToolError::new("InvalidArguments", "Give a shortcut such as Ctrl+S or Alt+Tab."));
     }
+    // Every key is checked before the first one is pressed.
+    let mut parsed = Vec::new();
     for chord in chords {
         let keys: Vec<VIRTUAL_KEY> = chord
             .split('+')
-            .map(|k| vk(k).ok_or_else(|| ToolError::new("InvalidArguments", format!("Unknown key '{k}' in '{chord}'."))))
+            .map(|k| vk(k).ok_or_else(|| ToolError::new("InvalidArguments", format!("'{k}' is not a key name, so nothing was pressed. This tool only presses keys and shortcuts; to write text use type_text."))))
             .collect::<Result<_, _>>()?;
+        parsed.push(keys);
+    }
+    for keys in parsed {
         let mut inputs: Vec<INPUT> = keys.iter().map(|&k| key(k, false)).collect();
         inputs.extend(keys.iter().rev().map(|&k| key(k, true)));
         send(&inputs)?;
@@ -103,25 +108,34 @@ pub fn shortcut(spec: &str) -> Result<(), ToolError> {
 }
 
 /// Types text as Unicode keystrokes into the focused control. Line breaks are
-/// sent as Enter and tabs as Tab, so editors receive real key presses.
+/// sent as Enter and tabs as Tab, so editors receive real key presses. Keys go
+/// out one at a time: some editors read a Unicode key press only when they get
+/// round to it, and in a burst they see the last character over and over.
 pub fn type_text(text: &str) -> Result<(), ToolError> {
-    for chunk in text.chars().collect::<Vec<_>>().chunks(64) {
+    for c in text.chars() {
         let mut inputs = Vec::new();
-        for &c in chunk {
-            match c {
-                '\r' => {}
-                '\n' => inputs.extend([key(VK_RETURN, false), key(VK_RETURN, true)]),
-                '\t' => inputs.extend([key(VK_TAB, false), key(VK_TAB, true)]),
-                c => {
-                    let mut buf = [0u16; 2];
-                    for &unit in c.encode_utf16(&mut buf).iter() {
-                        inputs.extend([unicode(unit, false), unicode(unit, true)]);
-                    }
+        match c {
+            '\r' => continue,
+            '\n' => inputs.extend([key(VK_RETURN, false), key(VK_RETURN, true)]),
+            '\t' => inputs.extend([key(VK_TAB, false), key(VK_TAB, true)]),
+            c => {
+                let mut buf = [0u16; 2];
+                for &unit in c.encode_utf16(&mut buf).iter() {
+                    inputs.extend([unicode(unit, false), unicode(unit, true)]);
                 }
             }
         }
         send(&inputs)?;
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    Ok(())
+}
+
+/// Deletes `count` characters before the caret.
+pub fn backspace(count: usize) -> Result<(), ToolError> {
+    for _ in 0..count {
+        send(&[key(VK_BACK, false), key(VK_BACK, true)])?;
+        std::thread::sleep(Duration::from_millis(4));
     }
     Ok(())
 }
@@ -223,5 +237,41 @@ pub fn set_clipboard(text: &str) -> Result<(), ToolError> {
         })();
         let _ = CloseClipboard();
         result
+    }
+}
+
+pub enum Clipboard {
+    Empty,
+    Text(String),
+    /// Something other than text (a picture, files), or it could not be read.
+    Other,
+}
+/// What the clipboard holds now.
+pub fn clipboard_text() -> Clipboard {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, CountClipboardFormats, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    unsafe {
+        if CountClipboardFormats() == 0 {
+            return Clipboard::Empty;
+        }
+        if OpenClipboard(None).is_err() {
+            return Clipboard::Other;
+        }
+        let text = GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(|h| {
+            let mem = HGLOBAL(h.0);
+            let ptr = GlobalLock(mem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(ptr, GlobalSize(mem) / 2);
+            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            let s = String::from_utf16_lossy(&units[..end]);
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        text.map_or(Clipboard::Other, Clipboard::Text)
     }
 }

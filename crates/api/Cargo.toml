@@ -13,6 +13,8 @@ observability = { path = "../observability" }
 tools = { path = "../tools" }
 memory = { path = "../memory" }
 desktop = { path = "../desktop" }
+mcp = { path = "../mcp" }
+knowledge = { path = "../knowledge" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

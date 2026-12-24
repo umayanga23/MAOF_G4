@@ -83,7 +83,81 @@ async fn test_provider(
     service.test_provider(&provider_id).await
 }
 
+// Third-party tool servers; see api::tool_servers.
+#[tauri::command]
+async fn search_tools(query: String) -> Result<Vec<mcp::registry::Found>, String> {
+    api::tool_servers::search(&query).await
+}
+#[tauri::command]
+async fn tool_servers(service: State<'_, Arc<Service>>) -> Result<Vec<api::tool_servers::View>, String> {
+    service.tool_servers().await
+}
+#[tauri::command]
+async fn add_tool_server(service: State<'_, Arc<Service>>, server: api::tool_servers::NewServer) -> Result<String, String> {
+    service.add_tool_server(server).await
+}
+#[tauri::command]
+async fn refresh_tool_server(
+    service: State<'_, Arc<Service>>,
+    id: String,
+    values: std::collections::BTreeMap<String, String>,
+) -> Result<usize, String> {
+    service.refresh_tool_server(&id, values).await
+}
+#[tauri::command]
+async fn set_tool_server_enabled(service: State<'_, Arc<Service>>, id: String, on: bool) -> Result<(), String> {
+    service.set_tool_server_enabled(&id, on).await
+}
+#[tauri::command]
+async fn set_tool_ask(service: State<'_, Arc<Service>>, id: String, tool: String, ask: bool) -> Result<(), String> {
+    service.set_tool_ask(&id, &tool, ask).await
+}
+#[tauri::command]
+async fn give_tool_server(service: State<'_, Arc<Service>>, id: String, agent_id: String, give: bool) -> Result<(), String> {
+    service.give_tool_server(&id, &agent_id, give).await
+}
+#[tauri::command]
+async fn remove_tool_server(service: State<'_, Arc<Service>>, id: String) -> Result<(), String> {
+    service.remove_tool_server(&id).await
+}
+
+// Finding information in the user's files and on the web; see api::knowledge.
+#[tauri::command]
+async fn knowledge(service: State<'_, Arc<Service>>) -> Result<api::knowledge::View, String> {
+    service.knowledge().await
+}
+#[tauri::command]
+async fn add_knowledge(paths: Vec<std::path::PathBuf>) -> Result<(), String> {
+    api::knowledge::add(paths)
+}
+#[tauri::command]
+async fn remove_knowledge(id: i64) -> Result<(), String> {
+    api::knowledge::remove(id)
+}
+#[tauri::command]
+async fn refresh_knowledge() -> Result<(), String> {
+    api::knowledge::refresh()
+}
+#[tauri::command]
+async fn search_knowledge(query: String) -> Result<Vec<knowledge::library::Hit>, String> {
+    api::knowledge::try_search(query).await
+}
+#[tauri::command]
+async fn set_web_search(provider: knowledge::web::Provider, key: Option<String>) -> Result<(), String> {
+    api::knowledge::set_web(provider, key).await
+}
+
 /// Desktop tools the agents can be given, with their risk and group.
+/// Activity log entries newer than `after` (at most `limit`, newest kept).
+#[tauri::command]
+fn activity_log(after: u64, limit: usize) -> api::activity::Page {
+    api::activity::since(after, limit.clamp(1, 5000))
+}
+/// Empties the live view; the daily log files are kept.
+#[tauri::command]
+fn clear_activity_view() {
+    api::activity::clear_view();
+}
 #[tauri::command]
 fn desktop_tools() -> Result<Vec<domain::prototype::ToolSpec>, String> {
     Ok(api::agent_tools::controller()?.catalog())
@@ -114,9 +188,19 @@ fn main() {
             let directory = std::env::var_os("ORCHESTRATION_LAB_DATA_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or(app.path().app_data_dir()?);
+            if let Err(e) = api::activity::init(&directory.join("logs")) {
+                eprintln!("Activity log disabled: {e}");
+            }
+            api::activity::system(
+                api::activity::Level::Info,
+                "MAOF started",
+                format!("Workspace folder: {}", directory.display()),
+            );
             let service = Service::open(&directory).map_err(std::io::Error::other)?;
             models::library::open(&directory).map_err(std::io::Error::other)?;
             api::agent_tools::init(directory.join("desktop"));
+            api::tool_servers::init(directory.join("tools"));
+            api::knowledge::init(directory.join("knowledge"));
             app.manage(service.clone());
             tauri::async_runtime::spawn(service.drive());
             if std::env::var_os("ORCHESTRATION_LAB_TEST_HIDDEN").is_none() {
@@ -129,10 +213,26 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             suggest_plan,
+            activity_log,
+            clear_activity_view,
             desktop_tools,
             desktop_policy,
             set_desktop_policy,
             call_desktop_tool,
+            search_tools,
+            tool_servers,
+            add_tool_server,
+            refresh_tool_server,
+            set_tool_server_enabled,
+            set_tool_ask,
+            give_tool_server,
+            remove_tool_server,
+            knowledge,
+            add_knowledge,
+            remove_knowledge,
+            refresh_knowledge,
+            search_knowledge,
+            set_web_search,
             discover_agent,
             command,
             export_run,
@@ -155,6 +255,11 @@ fn main() {
             local_models::unload_local_model,
             local_models::test_local_model
         ])
-        .run(tauri::generate_context!())
-        .expect("The desktop app could not start. Check WebView2 and the workspace checkpoint.");
+        .build(tauri::generate_context!())
+        .expect("The desktop app could not start. Check WebView2 and the workspace checkpoint.")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                api::tool_servers::shutdown();
+            }
+        });
 }

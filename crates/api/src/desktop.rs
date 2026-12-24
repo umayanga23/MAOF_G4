@@ -162,7 +162,9 @@ impl Service {
                 }
             }
         }
+        let before = workspace.clone();
         engine::interrupt_on_restart(&mut workspace, now());
+        crate::activity::after_commit(&before, &workspace);
         store.save(&workspace)?;
         let mut monitor = Monitor::default();
         let host = monitor.sample();
@@ -213,33 +215,90 @@ impl Service {
             return Ok(engine::supervisor::rule_plan(&supervisor, &workspace.agents, prompt));
         }
         async fn ask(job: &domain::prototype::Job) -> Result<String, String> {
-            let reply = tokio::time::timeout(Duration::from_secs(600), llm::local::execute(job))
-                .await
-                .map_err(|_| "The planner took longer than 10 minutes to answer.".to_string())?;
+            let call = crate::activity::ModelCall::start(job, "", "Planning");
+            let reply = match tokio::time::timeout(Duration::from_secs(600), llm::local::execute(job)).await {
+                Ok(reply) => reply,
+                Err(_) => StepResult {
+                    text: String::new(),
+                    tokens: None,
+                    error: Some("The planner took longer than 10 minutes to answer (timed out).".into()),
+                },
+            };
+            call.finish(&reply);
             match reply.error {
                 Some(error) => Err(format!("{} could not make a plan: {error}", job.agent.name)),
                 None => Ok(reply.text),
             }
         }
+        observability::activity::Entry::new(
+            observability::activity::Level::Info,
+            observability::activity::Kind::Message,
+            format!("Asked {} to plan the work", supervisor.name),
+        )
+        .from("You")
+        .to(supervisor.name.clone())
+        .body(prompt.to_owned())
+        .record();
         let down = crate::availability::unavailable(&workspace.agents, &workspace.settings).await;
+        for (id, why) in &down {
+            let name = workspace.agents.iter().find(|a| &a.id == id).map_or(id.as_str(), |a| a.name.as_str());
+            crate::activity::system(
+                observability::activity::Level::Warning,
+                format!("{name} cannot work right now"),
+                format!("{why}. It is left out of this plan."),
+            );
+        }
         if down.iter().any(|(id, _)| *id == supervisor.id) {
             let why = &down.iter().find(|(id, _)| *id == supervisor.id).unwrap().1;
             return Err(format!("{} cannot run: {why}.", supervisor.name));
         }
-        let team = crate::availability::team(&workspace.agents, &down, &supervisor.id);
-        let goal = format!("{prompt}{}", crate::availability::note(&workspace.agents, &down));
-        let job = engine::supervisor::planning_job(&supervisor, &team, &goal, &workspace.settings);
+        let team = crate::tool_servers::usable(crate::availability::team(&workspace.agents, &down, &supervisor.id));
+        let goal = format!("{prompt}{}", crate::availability::note(&down));
+        let mut notes = crate::availability::model_notes(&team);
+        let tools = crate::tool_servers::notes();
+        let spare: Vec<String> = tools.keys().cloned().collect();
+        notes.extend(tools);
+        let job = engine::supervisor::planning_job(&supervisor, &team, &notes, &goal, &workspace.settings);
         let text = ask(&job).await?;
         let workspace_agents = team;
-        match engine::supervisor::parse_plan(&text, &supervisor, &workspace_agents) {
+        let plan = match engine::supervisor::parse_plan(&text, &supervisor, &workspace_agents, &spare) {
             Ok(plan) => Ok(plan),
             // One repair round: the planner sees why its reply was unusable.
             Err(error) => {
+                crate::activity::system(
+                    observability::activity::Level::Warning,
+                    format!("{}'s plan was not usable; asking once more", supervisor.name),
+                    error.clone(),
+                );
                 let text = ask(&engine::supervisor::repair_job(&job, &text, &error)).await?;
-                engine::supervisor::parse_plan(&text, &supervisor, &workspace_agents)
+                engine::supervisor::parse_plan(&text, &supervisor, &workspace_agents, &spare)
                     .map_err(|e| format!("{e} (after one corrected attempt)"))
             }
+        };
+        match &plan {
+            Ok(plan) => {
+                let steps: Vec<String> = plan
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let who = workspace_agents.iter().chain(std::iter::once(&supervisor)).find(|a| a.id == t.agent_id).map_or(t.agent_id.as_str(), |a| a.name.as_str());
+                        format!("{}. {} — {who}", i + 1, t.name)
+                    })
+                    .collect();
+                observability::activity::Entry::new(
+                    observability::activity::Level::Success,
+                    observability::activity::Kind::Message,
+                    format!("Proposed a plan with {} step(s)", plan.tasks.len()),
+                )
+                .from(supervisor.name.clone())
+                .to("You")
+                .body(format!("{}\n\n{}", plan.summary, steps.join("\n")))
+                .record();
+            }
+            Err(e) => crate::activity::system(observability::activity::Level::Error, format!("{} could not make a plan", supervisor.name), e.clone()),
         }
+        plan
     }
     pub async fn snapshot(&self) -> Snapshot {
         let s = self.0.lock().await;
@@ -344,9 +403,17 @@ impl Service {
                 if let Some(s) = run.supervision.as_mut() {
                     let keep = crate::availability::team(&s.team, &down, &s.supervisor.id);
                     s.team = keep;
+                    s.model_notes = crate::availability::model_notes(&s.team);
+                    s.model_notes.extend(crate::tool_servers::notes());
+                    s.model_sizes = crate::availability::model_sizes(&s.team);
                 }
                 crate::agent_tools::pin(run);
-                if run.settings.mode != Mode::Demo && plan.tasks.iter().any(|t| t.uses_pc) && run.tools.is_empty() {
+                if run.settings.mode != Mode::Demo {
+                    if let Some(t) = plan.tasks.iter().find(|t| t.tool.as_deref().is_some_and(|g| !crate::agent_tools::has_group(run, Some(g)))) {
+                        return Err(format!("Step '{}' needs a tool that is turned off or was removed. Turn it on in Tools, or plan again.", t.name));
+                    }
+                }
+                if run.settings.mode != Mode::Demo && plan.tasks.iter().any(|t| t.uses_pc && t.tool.is_none()) && !crate::agent_tools::has_group(run, None) {
                     return Err(match crate::agent_tools::controller() {
                         Err(e) => format!("This plan needs to operate the PC, but desktop control could not start: {e}"),
                         Ok(_) => "This plan needs to operate the PC, but desktop control is turned off in its policy (\"enabled\": false).".into(),
@@ -543,10 +610,17 @@ impl Service {
     ) -> StepResult {
         // A stop/recovery accepted before this gate prevents the queued request.
         // Once the gate passes, transport is in flight and stop cannot undo it.
-        let permitted = {
+        let (permitted, run_name, task_name) = {
             let _gate = self.2.lock().await;
             let s = self.0.lock().await;
-            s.fault.is_none()
+            let run = s.workspace.runs.iter().find(|r| r.id == job.run_id);
+            let names = (
+                run.map(|r| r.name.clone()).unwrap_or_default(),
+                run.and_then(|r| r.tasks.iter().find(|t| t.definition.id == job.task_id))
+                    .map(|t| t.definition.name.clone())
+                    .unwrap_or_default(),
+            );
+            let permitted = s.fault.is_none()
                 && s.workspace.runs.iter().any(|run| {
                     run.id == job.run_id
                         && matches!(run.status, RunStatus::Running | RunStatus::Paused)
@@ -558,7 +632,8 @@ impl Service {
                             && run.supervision.as_ref().is_some_and(|s| {
                                 s.attempt_id.as_deref() == Some(&job.attempt_id)
                             })))
-                })
+                });
+            (permitted, names.0, names.1)
         };
         if !permitted {
             return StepResult {
@@ -573,7 +648,10 @@ impl Service {
         if let JobKind::Tool(call) = &job.kind {
             return crate::agent_tools::execute(job, call).await;
         }
-        llm::local::execute(job).await
+        let call = crate::activity::ModelCall::start(job, &run_name, &task_name);
+        let result = llm::local::execute(job).await;
+        call.finish(&result);
+        result
     }
     fn execute_document(&self, job: Job) {
         // Policy validation, file-open/read and accepting its result serialize

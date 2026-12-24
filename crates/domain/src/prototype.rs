@@ -385,6 +385,14 @@ pub struct TaskDefinition {
     /// Retry limit for this task; overrides the agent's and the run's default.
     #[serde(default)]
     pub retry_limit: Option<u32>,
+    /// The planner said this task only produces text: its agent gets no PC
+    /// tools for it, even if it has them. Older tasks keep their tools.
+    #[serde(default)]
+    pub text_only: bool,
+    /// The one tool group this step works with: "desktop" or a third-party
+    /// server ("mcp:<id>"). None lets the agent use every tool it has.
+    #[serde(default)]
+    pub tool_group: Option<String>,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -442,6 +450,10 @@ pub struct TaskRun {
     /// Tool calls made by this task's agent (model → tool → model loop).
     #[serde(default)]
     pub tool_loop: Option<ToolLoop>,
+    /// Usage (known and uncertain) spent by agents this task had before it was
+    /// reassigned: it counts against the run, not against the current agent.
+    #[serde(default)]
+    pub earlier_agents_tokens: u64,
 }
 /// The latest A2A step, pinned to the task's saved agent endpoint/version.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -550,9 +562,12 @@ pub struct PlannedTask {
     pub instructions: String,
     #[serde(default)]
     pub dependencies: Vec<String>,
-    /// The planner says this task must act on the PC (needs desktop tools).
+    /// The planner says this task must act with tools: on the PC, or with `tool`.
     #[serde(default)]
     pub uses_pc: bool,
+    /// The third-party tool server this task works with ("mcp:<id>").
+    #[serde(default)]
+    pub tool: Option<String>,
     #[serde(default)]
     pub retry_limit: Option<u32>,
 }
@@ -562,6 +577,9 @@ pub struct Plan {
     pub supervisor_id: String,
     pub summary: String,
     pub tasks: Vec<PlannedTask>,
+    /// Search terms for tools the goal needs that no team member has.
+    #[serde(default)]
+    pub missing_tools: Vec<String>,
     /// True when made by fixed rules (Demo mode) instead of the supervisor's model.
     #[serde(default)]
     pub rule_based: bool,
@@ -637,6 +655,14 @@ pub struct Supervision {
     /// Each task's output before its latest restart, to spot repeated results.
     #[serde(default)]
     pub previous_outputs: std::collections::BTreeMap<String, String>,
+    /// What the supervisor is told about each agent's model (by agent ID),
+    /// measured from the model itself so it can judge which agent is stronger.
+    #[serde(default)]
+    pub model_notes: std::collections::BTreeMap<String, String>,
+    /// Measured size of each agent's model in millions of parameters (by agent
+    /// ID), where known.
+    #[serde(default)]
+    pub model_sizes: std::collections::BTreeMap<String, u32>,
 }
 impl Run {
     pub fn tokens(&self) -> u64 {
@@ -757,4 +783,8 @@ pub struct ToolLoop {
     /// Model replies in a row that were not a usable action.
     #[serde(default)]
     pub invalid_replies: u32,
+    /// Calls made before the current attempt: kept as history, but limits on
+    /// failures, repeats and the number of calls start fresh with each attempt.
+    #[serde(default)]
+    pub earlier_calls: usize,
 }

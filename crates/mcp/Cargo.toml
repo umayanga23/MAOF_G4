@@ -1,0 +1,18 @@
+[package]
+name = "mcp"
+version.workspace = true
+edition.workspace = true
+description = "Third-party MCP tool servers: registry search, saved servers, and the client that runs them on this PC."
+
+[dependencies]
+domain = { path = "../domain" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+models = { path = "../models", default-features = false }

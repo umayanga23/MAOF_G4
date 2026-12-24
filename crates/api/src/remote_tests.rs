@@ -180,6 +180,15 @@ fn count(server: &Server, method: &str) -> usize {
         .filter(|v| v["method"] == method)
         .count()
 }
+/// Tokens reserved when the run's first step was dispatched (from its event).
+fn reserved(run: &Run) -> u64 {
+    run.events
+        .iter()
+        .find(|e| e.kind == "dispatch")
+        .and_then(|e| e.message.split(" tokens reserved").next()?.rsplit(' ').next()?.parse().ok())
+        .expect("a dispatch event with its reservation")
+}
+
 #[tokio::test]
 async fn supervised_panic_after_remote_response_preserves_identity_and_resumes_without_replay() {
     let server = server("accept", false).await;
@@ -219,7 +228,7 @@ async fn supervised_panic_after_remote_response_preserves_identity_and_resumes_w
     })
     .await
     .unwrap();
-    assert_eq!(paused.uncertain(), 128);
+    assert_eq!(paused.uncertain(), reserved(&paused));
     assert!(paused.tasks[0].attempt_id.is_none());
     assert_eq!(
         paused.tasks[0].remote.as_ref().unwrap().task_id.as_deref(),
@@ -318,11 +327,12 @@ async fn restart_gets_saved_task_without_submission_or_new_budget_and_fences_old
     let service = Service::open(&path).unwrap();
     let interrupted = service.snapshot().await.workspace.runs.remove(0);
     assert_eq!(interrupted.status, RunStatus::Interrupted);
-    assert_eq!(interrupted.uncertain(), 128);
+    assert_eq!(interrupted.uncertain(), reserved(&interrupted));
     // Repeated restarts must not compound the same uncertain reservation.
     drop(service);
     let service = Service::open(&path).unwrap();
-    assert_eq!(service.snapshot().await.workspace.runs[0].uncertain(), 128);
+    let again = service.snapshot().await.workspace.runs[0].clone();
+    assert_eq!(again.uncertain(), reserved(&again));
     control(&service, &saved.id, "recover").await;
     control(&service, &saved.id, "resume").await;
     server.finished.store(true, Ordering::SeqCst);
@@ -362,7 +372,7 @@ async fn lost_submission_identity_is_never_replayed_even_after_restart_or_stop()
     assert!(service.execute_remote(&job).await.is_none());
     let paused = service.snapshot().await.workspace.runs.remove(0);
     assert_eq!(paused.status, RunStatus::Paused);
-    assert_eq!(paused.uncertain(), 128);
+    assert_eq!(paused.uncertain(), reserved(&paused));
     assert_eq!(paused.tasks[0].remote.as_ref().unwrap().state, "unknown");
     drop(service);
     let service = Service::open(&path).unwrap();
@@ -430,7 +440,7 @@ async fn rejected_cancel_stays_uncertain_then_manual_recheck_settles_without_rep
     assert!(worker.await.unwrap().is_none());
     let stopped = service.snapshot().await.workspace.runs.remove(0);
     assert_eq!(stopped.status, RunStatus::Cancelled);
-    assert_eq!(stopped.uncertain(), 128);
+    assert_eq!(stopped.uncertain(), reserved(&stopped));
     assert_eq!(
         stopped.tasks[0].remote.as_ref().unwrap().cancellation,
         RemoteCancellation::Unconfirmed

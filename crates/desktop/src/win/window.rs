@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -147,8 +147,9 @@ pub fn resolve(target: &str) -> Result<Win, ToolError> {
     windows
         .iter()
         .find(|w| w.title.to_lowercase() == needle)
-        .or_else(|| windows.iter().find(|w| w.title.to_lowercase().contains(&needle)))
+        // An app's own name comes before titles that merely contain it.
         .or_else(|| windows.iter().find(|w| w.process.to_lowercase().trim_end_matches(".exe") == needle.trim_end_matches(".exe")))
+        .or_else(|| windows.iter().find(|w| w.title.to_lowercase().contains(&needle)))
         .or_else(|| windows.iter().find(|w| w.process.to_lowercase().contains(&needle)))
         .cloned()
         .ok_or_else(|| ToolError::new("WindowNotFound", format!("No open window matches '{target}'. Use list_windows to see what is open.")))
@@ -163,8 +164,26 @@ pub fn allowed(w: &Win, policy: &crate::Policy) -> Result<(), ToolError> {
 }
 
 /// Brings a window to the front. Windows restricts focus stealing, so this
-/// attaches to the foreground thread's input queue and taps Alt first.
+/// attaches to the foreground thread's input queue and taps a key first. The
+/// key is one no app reacts to: tapping Alt would put the focus in a menu bar.
+/// If Windows still refuses, minimizing and restoring the window activates it.
 pub fn focus(hwnd: HWND) -> bool {
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return true;
+    }
+    if try_focus(hwnd) || try_focus(hwnd) {
+        return true;
+    }
+    unsafe {
+        let maximized = IsZoomed(hwnd).as_bool();
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        std::thread::sleep(Duration::from_millis(250));
+        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_RESTORE });
+    }
+    try_focus(hwnd)
+}
+
+fn try_focus(hwnd: HWND) -> bool {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -173,11 +192,12 @@ pub fn focus(hwnd: HWND) -> bool {
         let fg_thread = GetWindowThreadProcessId(fg, None);
         let me = GetCurrentThreadId();
         let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
-        let alt = |flags| INPUT {
+        const UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+        let tap = |flags| INPUT {
             r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: flags, ..Default::default() } },
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: UNASSIGNED, dwFlags: flags, ..Default::default() } },
         };
-        SendInput(&[alt(Default::default()), alt(KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32);
+        SendInput(&[tap(Default::default()), tap(KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         if attached {

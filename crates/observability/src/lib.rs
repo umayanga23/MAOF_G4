@@ -1,2 +1,3 @@
-//! Host CPU/RAM sampling. Structured decisions are emitted by the coordinator.
+﻿//! Host CPU/RAM sampling and the activity log shown to users.
+pub mod activity;
 pub mod host;

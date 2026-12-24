@@ -36,6 +36,30 @@ pub struct Resources {
     pub logical_cores: usize,
 }
 
+/// While this exists, Windows does not go to sleep by itself (closing the lid
+/// or choosing Sleep still works). Must be dropped on the thread that made it.
+pub struct KeepAwake(std::marker::PhantomData<*const ()>);
+impl KeepAwake {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Power::*;
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        }
+        Self(std::marker::PhantomData)
+    }
+}
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Power::*;
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
 pub fn resources() -> Resources {
     Resources {
         memory: memory(),

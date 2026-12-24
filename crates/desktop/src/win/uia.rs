@@ -69,6 +69,10 @@ fn root(hwnd: HWND) -> Result<IUIAutomationElement, ToolError> {
 pub fn resolve(id: &str) -> Result<(window::Win, IUIAutomationElement), ToolError> {
     let mut parts = id.split('/');
     let handle = parts.next().unwrap_or_default();
+    // Never guessed from a window title: that could reach another app.
+    if !handle.trim().to_lowercase().starts_with("0x") || window::parse_handle(handle).is_none() {
+        return Err(ToolError::new("InvalidArguments", format!("'{id}' is not an element ID, so nothing was done. IDs look like 0x1A2B/0/3 and come from find_element or get_ui_tree.")));
+    }
     let win = window::resolve(handle)?;
     let w = walker()?;
     let mut el = root(win.hwnd)?;
@@ -112,6 +116,10 @@ fn read_text(el: &IUIAutomationElement, max: i32) -> String {
                 return s;
             }
         }
+    }
+    // An empty text field is empty: its label is not its content.
+    if matches!(type_of(el), "Edit" | "Document") {
+        return String::new();
     }
     bstr(unsafe { el.CurrentName() })
 }
@@ -227,7 +235,8 @@ pub fn find(target: &str, c: &Criteria, limit: usize, policy: &crate::Policy) ->
             }
         }
     }
-    Ok(json!({"window": win.id(), "elements": found, "searched": visited}))
+    let hint = found.is_empty().then_some("Nothing matched. Try only control_type (for example Edit, Document or Button) with the other criteria empty, or get_ui_tree.");
+    Ok(json!({"window": win.id(), "elements": found, "searched": visited, "hint": hint}))
 }
 
 pub fn wait_for(target: &str, c: &Criteria, timeout: Duration, policy: &crate::Policy) -> Result<Value, ToolError> {
@@ -422,7 +431,7 @@ pub fn write(id: &str, text: &str, how: Write, policy: &crate::Policy) -> Result
                 input::shortcut("Ctrl+End")?;
             }
             if !text.is_empty() && !matches!(how, Write::Clear) {
-                input::type_text(text)?;
+                method = enter_text(&el, text, false)?.1;
             }
         }
     }
@@ -476,6 +485,191 @@ pub fn names(target: &str) -> Result<Vec<String>, ToolError> {
     Ok(out)
 }
 
+fn type_of(el: &IUIAutomationElement) -> &'static str {
+    control_type(unsafe { el.CurrentControlType() }.unwrap_or(UIA_CustomControlTypeId))
+}
+
+/// Whether keystrokes sent to this control would enter text.
+fn takes_text(el: &IUIAutomationElement) -> bool {
+    let yes = |r: windows::core::Result<windows::core::BOOL>| r.is_ok_and(|b| b.as_bool());
+    if !yes(unsafe { el.CurrentIsEnabled() }) || !yes(unsafe { el.CurrentIsKeyboardFocusable() }) {
+        return false;
+    }
+    match pattern::<IUIAutomationValuePattern>(el, UIA_ValuePatternId) {
+        Some(v) => !yes(unsafe { v.CurrentIsReadOnly() }),
+        None => matches!(type_of(el), "Edit" | "Document") || pattern::<IUIAutomationTextPattern>(el, UIA_TextPatternId).is_some(),
+    }
+}
+
+/// Makes sure text typed into a window (already in front) reaches a text
+/// field: leaves an active menu, and when no field has focus, focuses the
+/// window's main text area. If it is unclear which field is meant, nothing is
+/// typed and the fields are named. Windows that expose no text field (custom
+/// drawn apps) are typed into as they are.
+pub fn ready_to_type(win: &window::Win) -> Result<(), ToolError> {
+    let a = automation()?;
+    let focused = || unsafe { a.GetFocusedElement() }.ok();
+    let in_menu = || focused().is_some_and(|e| matches!(type_of(&e), "Menu" | "MenuBar" | "MenuItem"));
+    for _ in 0..4 {
+        if !in_menu() {
+            break;
+        }
+        input::shortcut("Escape")?;
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    if focused().is_some_and(|e| takes_text(&e)) {
+        return Ok(());
+    }
+    let area = |r: &RECT| (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
+    let w = walker()?;
+    let top = root(win.hwnd)?;
+    let whole = area(&rect(&top));
+    let mut queue = std::collections::VecDeque::from([Node { el: top, id: win.id() }]);
+    let (mut fields, mut visited) = (Vec::new(), 0usize);
+    while let Some(node) = queue.pop_front() {
+        visited += 1;
+        if visited > 3000 {
+            break;
+        }
+        let visible = !unsafe { node.el.CurrentIsOffscreen() }.is_ok_and(|b| b.as_bool());
+        if visible && matches!(type_of(&node.el), "Edit" | "Document") && !is_password(&node.el) && takes_text(&node.el) {
+            fields.push((area(&rect(&node.el)), node));
+            continue;
+        }
+        if node.id.matches('/').count() < 25 {
+            for (i, ch) in children(&w, &node.el).into_iter().enumerate() {
+                queue.push_back(Node { el: ch, id: format!("{}/{i}", node.id) });
+            }
+        }
+    }
+    fields.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+    let Some((size, main)) = fields.first() else {
+        return if in_menu() {
+            Err(ToolError::new("NoTextField", "A menu has the focus and no text field was found, so nothing was typed. Look at the window with observe_window."))
+        } else {
+            Ok(())
+        };
+    };
+    // The main text area is one that fills a good part of the window.
+    if *size * 5 >= whole {
+        let _ = unsafe { main.el.SetFocus() };
+        if window::wait_until(Duration::from_millis(1000), || focused().is_some_and(|e| takes_text(&e))) {
+            return Ok(());
+        }
+    }
+    let list: Vec<String> = fields.iter().take(6)
+        .map(|(_, n)| format!("{} ({} '{}')", n.id, type_of(&n.el), bstr(unsafe { n.el.CurrentName() }).chars().take(60).collect::<String>()))
+        .collect();
+    Err(ToolError::new("NoTextField", format!("No text field has the focus, so nothing was typed. Give 'element' to choose one of: {}.", list.join(", "))))
+}
+
+/// The text a control holds, when it exposes it (an empty field is "").
+fn field_text(el: &IUIAutomationElement) -> Option<String> {
+    let nl = |s: String| s.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some(t) = pattern::<IUIAutomationTextPattern>(el, UIA_TextPatternId) {
+        if let Ok(b) = unsafe { t.DocumentRange().and_then(|r| r.GetText(1_000_000)) } {
+            return Some(nl(b.to_string()));
+        }
+    }
+    let v = pattern::<IUIAutomationValuePattern>(el, UIA_ValuePatternId)?;
+    unsafe { v.CurrentValue() }.ok().map(|b| nl(b.to_string()))
+}
+
+#[derive(Debug, PartialEq)]
+enum Entered {
+    /// The text is there (possibly completed further by the app).
+    Correct,
+    /// Exactly this many other characters were inserted instead.
+    Wrong(usize),
+    /// The text did not change, or changed in a way that says nothing.
+    Unknown,
+}
+
+/// Compares a field before and after typing.
+fn compare(before: &str, after: &str, text: &str) -> Entered {
+    let (b, a): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
+    let t: Vec<char> = text.replace("\r\n", "\n").replace('\r', "\n").chars().collect();
+    if a.len() <= b.len() || t.is_empty() {
+        return Entered::Unknown;
+    }
+    let start = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
+    let end = b[start..].iter().rev().zip(a.iter().rev()).take_while(|(x, y)| x == y).count();
+    if start + end != b.len() {
+        return Entered::Unknown;
+    }
+    // Repeated characters leave the exact position open; any that fits will do.
+    let n = a.len() - b.len();
+    let fits = (start.saturating_sub(n)..=start).any(|k| n >= t.len() && a[k..].starts_with(&t) && a[..k] == b[..k] && a[k + n..] == b[k..]);
+    if fits { Entered::Correct } else { Entered::Wrong(n) }
+}
+
+/// Text longer than this is pasted: typing it key by key is slow.
+const PASTE_FROM: usize = 300;
+
+/// Pastes text, then puts back the text the user had on the clipboard.
+fn paste_keeping_clipboard(text: &str, landed: impl FnMut() -> bool) -> Result<bool, ToolError> {
+    let saved = input::clipboard_text();
+    input::set_clipboard(text)?;
+    input::shortcut("Ctrl+V")?;
+    let ok = window::wait_until(Duration::from_millis(3000), landed);
+    if let input::Clipboard::Text(old) = saved {
+        let _ = input::set_clipboard(&old);
+    }
+    Ok(ok)
+}
+
+/// Enters text at the caret of the focused control and reads it back. If the
+/// control shows other characters than were typed, exactly those are deleted
+/// and the text is pasted instead. Returns (verified, method).
+fn enter_text(el: &IUIAutomationElement, text: &str, paste: bool) -> Result<(bool, &'static str), ToolError> {
+    let before = field_text(el);
+    let check = || match (&before, field_text(el)) {
+        (Some(b), Some(a)) => compare(b, &a, text),
+        _ => Entered::Unknown,
+    };
+    // Pasting would lose a picture or files the user has on the clipboard.
+    let may_paste = !matches!(input::clipboard_text(), input::Clipboard::Other);
+    let pasted = paste || (may_paste && text.chars().count() > PASTE_FROM);
+    let method = if pasted {
+        if paste_keeping_clipboard(text, || check() == Entered::Correct)? {
+            return Ok((true, "clipboard"));
+        }
+        "clipboard"
+    } else {
+        input::type_text(text)?;
+        if window::wait_until(Duration::from_millis(1500), || check() == Entered::Correct) {
+            return Ok((true, "keyboard"));
+        }
+        "keyboard"
+    };
+    let Entered::Wrong(extra) = check() else { return Ok((false, method)) };
+    input::backspace(extra)?;
+    let clean = window::wait_until(Duration::from_millis(2000), || field_text(el) == before);
+    if clean && !pasted && may_paste && paste_keeping_clipboard(text, || check() == Entered::Correct)? {
+        return Ok((true, "clipboard"));
+    }
+    Err(ToolError::new(
+        "TextNotEntered",
+        if clean { "The app did not take the text correctly, so it was removed again. The field is as it was before." }
+        else { "The app did not take the text correctly. Read the field with read_element_text before typing again." },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compare, Entered::*};
+    #[test]
+    fn typed_text_is_compared_with_what_the_field_gained() {
+        assert_eq!(compare("", "5 x 1000 = 5000", "5 x 1000 = 5000"), Correct);
+        assert_eq!(compare("", "5 0000000000000", "5 x 1000 = 5000"), Wrong(15));
+        assert_eq!(compare("ab\nyz", "ab\nhi\nyz", "hi\r\n"), Correct);
+        assert_eq!(compare("aX", "abaX", "ab"), Correct, "position is ambiguous");
+        assert_eq!(compare("5000", "5000", "5000"), Unknown, "already there is not proof");
+        assert_eq!(compare("", "youtube.com", "you"), Correct, "completed by the app");
+        assert_eq!(compare("selected", "new text!", "new text!"), Unknown, "it replaced something");
+    }
+}
+
 /// Types (or pastes) into whatever control has keyboard focus, then reads the
 /// focused control back to verify. Refuses password fields.
 pub fn type_into_focused(text: &str, paste: bool, policy: &crate::Policy) -> Result<Value, ToolError> {
@@ -488,19 +682,11 @@ pub fn type_into_focused(text: &str, paste: bool, policy: &crate::Policy) -> Res
     if let Some(w) = window::list().into_iter().find(|w| w.pid == pid) {
         window::allowed(&w, policy)?;
     }
-    if paste {
-        input::set_clipboard(text)?;
-        input::shortcut("Ctrl+V")?;
-    } else {
-        input::type_text(text)?;
-    }
-    let norm = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n").trim_end().to_owned();
-    let tail: String = norm(text).chars().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
-    let verified = window::wait_until(Duration::from_millis(1500), || norm(&read_text(&el, 1_000_000)).contains(&tail));
+    let (verified, method) = enter_text(&el, text, paste)?;
     Ok(json!({
         "verified": verified,
-        "method": if paste { "clipboard" } else { "keyboard" },
+        "method": method,
         "focused": {"name": bstr(unsafe { el.CurrentName() }), "type": control_type(unsafe { el.CurrentControlType() }.unwrap_or(UIA_CustomControlTypeId))},
-        "hint": if verified { None } else { Some("The focused control does not show the text. Focus the right control first (set_focus or click_element), or check with OCR.") },
+        "hint": if verified { None } else { Some("The keys were sent, but this control does not let the text be read back. Check with read_screen_text before typing anything again.") },
     }))
 }

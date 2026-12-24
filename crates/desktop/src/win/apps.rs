@@ -222,7 +222,36 @@ fn scan_program_files(query: &str, limit: usize) -> Vec<App> {
     out
 }
 
+/// What a model typed as an app, reduced to a name to search for:
+/// "shell:Notepad.exe", "exe:C:\\x\\notepad.exe" or "notepad.exe" become "notepad".
+fn plain_name(query: &str) -> String {
+    let q = query.trim();
+    let q = q.strip_prefix("shell:").or_else(|| q.strip_prefix("exe:")).unwrap_or(q);
+    let q = q.rsplit(['\\', '/']).next().unwrap_or(q).trim();
+    let lower = q.to_ascii_lowercase();
+    if lower.ends_with(".exe") { q[..q.len() - 4].to_owned() } else { q.to_owned() }
+}
+
+/// A program on the system PATH (Notepad, Calculator, cmd…), by exact file name.
+fn on_path(name: &str) -> Option<App> {
+    if name.is_empty() || name.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let file = format!("{name}.exe");
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&file))
+        .find(|p| p.is_file())
+        .map(|path| App {
+            id: format!("exe:{}", path.display()),
+            name: name.to_owned(),
+            source: "system_path",
+            publisher: None,
+            location: path.parent().map(|p| p.display().to_string()),
+        })
+}
+
 pub fn search(query: &str, limit: usize) -> Result<Value, ToolError> {
+    let query = &plain_name(query);
     if query.trim().is_empty() {
         return Err(ToolError::new("InvalidArguments", "Give a search query."));
     }
@@ -231,6 +260,9 @@ pub fn search(query: &str, limit: usize) -> Result<Value, ToolError> {
     let mut apps: Vec<App> = hits.into_iter().map(|(_, a)| a).take(limit).collect();
     if apps.is_empty() {
         apps = scan_program_files(query.trim(), limit);
+    }
+    if apps.is_empty() {
+        apps.extend(on_path(query.trim()));
     }
     let running: Vec<Value> = window::list()
         .into_iter()
@@ -243,7 +275,14 @@ pub fn search(query: &str, limit: usize) -> Result<Value, ToolError> {
 /// Starts an app (an `application` id from list/search, or a name to search
 /// for) and verifies it by waiting for a new window or a newly focused one.
 pub fn launch(target: &str, timeout: Duration, policy: &crate::Policy) -> Result<Value, ToolError> {
-    let app = if target.starts_with("shell:") || target.starts_with("exe:") {
+    // An ID is used as given only if it is real: a listed app, or an existing
+    // program file. Anything else (a guessed "shell:Notepad.exe") is a name.
+    let known = match target.split_once(':') {
+        Some(("shell", _)) => all().into_iter().any(|a| a.id == target),
+        Some(("exe", path)) => std::path::Path::new(path).is_file(),
+        _ => false,
+    };
+    let app = if known {
         App { id: target.to_owned(), name: target.split_once(':').unwrap().1.to_owned(), source: "given", publisher: None, location: None }
     } else {
         let found = search(target, 1)?;
@@ -287,11 +326,36 @@ pub fn launch(target: &str, timeout: Duration, policy: &crate::Policy) -> Result
             }
         }
     }
+    // Leave the app ready to use: its window in front, reported as it is now.
+    if let Some(w) = opened.first_mut() {
+        window::focus(w.hwnd);
+        if let Some(now) = window::info(w.hwnd, &super::process::Names::load()) {
+            *w = now;
+        }
+    }
     Ok(json!({
         "verified": found && !opened.is_empty(),
         "application": app.id,
         "name": app.name,
         "windows": opened.iter().map(|w| w.json()).collect::<Vec<_>>(),
-        "hint": if opened.is_empty() { Some("No window appeared yet. The app may still be starting, may run in the background or tray, or may need a moment; use wait_for_window.") } else { None },
+        "hint": if opened.is_empty() { Some("No window appeared yet. The app may still be starting, may run in the background or tray, or may need a moment; use wait_for_window.") } else { Some("The app is open and in front. Do not launch it again; use this window handle for the next step.") },
     }))
+}
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn guessed_ids_and_file_names_become_plain_names() {
+        assert_eq!(super::plain_name("shell:Notepad.exe"), "Notepad");
+        assert_eq!(super::plain_name(r"exe:C:\\Windows\\notepad.EXE"), "notepad");
+        assert_eq!(super::plain_name(" Paint "), "Paint");
+    }
+    #[test]
+    fn programs_on_the_path_are_found_and_guessed_ids_still_launchable() {
+        // cmd.exe is on the PATH of every Windows install.
+        let app = super::on_path("cmd").expect("cmd on PATH");
+        assert!(app.id.to_ascii_lowercase().ends_with("cmd.exe"));
+        let found = super::search("shell:cmd.exe", 3).unwrap();
+        assert!(!found["applications"].as_array().unwrap().is_empty(), "{found}");
+    }
 }

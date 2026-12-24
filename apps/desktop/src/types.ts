@@ -7,7 +7,7 @@ export interface ExternalAgent {protocol:'http_json'|'a2a_json_rpc';endpoint:str
 export interface Agent {id:string;version:number;name:string;role:string;instructions:string;model:string;priority:number;memory_mb:number;token_budget:number;report_permission:'deny'|'ask'|'allow';read_permission:'deny'|'ask'|'allow';external:ExternalAgent|null;provider_id?:string|null;supervisor?:boolean;local_model_id?:string|null;tools?:string[];vision?:boolean;retry_limit?:number|null;discovery:AgentDiscovery|null;capabilities:string[]}
 export interface DiscoveredSkill {id:string;name:string;description:string;tags:string[];input_modes:string[];output_modes:string[];authentication_required:boolean}
 export interface AgentDiscovery {card_url:string;name:string;description:string;agent_version:string;protocol_version:string;endpoint:string;streaming:boolean;authentication_required:boolean;skills:DiscoveredSkill[]}
-export interface Task {id:string;name:string;agent_id:string;assignment:'manual'|'capabilities';required_capabilities:string[];dependencies:string[];steps:number;publish_report:boolean;fail_once:boolean;release_after_ms:number;resource_plan:string[];document_id:string|null;instructions?:string;retry_limit?:number|null}
+export interface Task {id:string;name:string;agent_id:string;assignment:'manual'|'capabilities';required_capabilities:string[];dependencies:string[];steps:number;publish_report:boolean;fail_once:boolean;release_after_ms:number;resource_plan:string[];document_id:string|null;instructions?:string;retry_limit?:number|null;text_only?:boolean;tool_group?:string|null}
 export interface DocumentInput {id:string;name:string;bytes:number;sha256:string}
 export interface DocumentAccess {request:{id:string;document:DocumentInput};approval:boolean|null;done:boolean;revoked:boolean}
 export interface MemoryEntry {id:string;task_id:string;agent_id:string;kind:string;visibility:'private'|'shared';at_ms:number;text:string;truncated:boolean}
@@ -25,12 +25,20 @@ export interface ExperimentReport {format_version:number;engine:string;config:Ex
 
 export interface RemoteTask {submission_id:string;task_id:string|null;step:number;state:string;pending:boolean;updated_at:number;uncertain_tokens:number;cancellation:"none"|"requested"|"sent"|"confirmed"|"unconfirmed";detail:string}
 
-export interface PlannedTask {id:string;name:string;agent_id:string;instructions:string;dependencies:string[];uses_pc?:boolean;retry_limit?:number|null}
-export interface Plan {supervisor_id:string;summary:string;tasks:PlannedTask[];rule_based:boolean}
+export interface PlannedTask {id:string;name:string;agent_id:string;instructions:string;dependencies:string[];uses_pc?:boolean;/** "mcp:<server id>" */tool?:string|null;retry_limit?:number|null}
+export interface Plan {supervisor_id:string;summary:string;missing_tools?:string[];tasks:PlannedTask[];rule_based:boolean}
 export type SupervisorAction='continue'|'retry'|'reassign'|'add_task'|'finish'|'abort';
 export interface SupervisorDecision {at_ms:number;reports:string[];action:SupervisorAction;task_id:string|null;agent_id:string|null;reason:string;rule_based:boolean}
 export interface Supervision {supervisor:Agent;team:Agent[];summary:string;reviewed:string[];in_review:string[];attempt_id:string|null;decisions:SupervisorDecision[];reviews:number;rounds:Record<string,number>;outcome:'finished'|'aborted'|null;final_answer:string;tokens:number;uncertain_tokens:number;invalid_replies:number;last_error:string;question?:string|null;answer?:string|null;notice?:string|null;stuck?:number}
 export type ToolRisk='observe'|'act'|'destructive';
+/** A value a third-party tool needs; secret values are never sent back to the UI. */
+export interface ToolField {name:string;description:string;required:boolean;secret:boolean;argument:boolean;value:string}
+export interface ToolServer {id:string;name:string;description:string;registry_name:string;link:string;command:string;args:string[];fields:ToolField[];enabled:boolean;tools:{name:string;description:string;risk:ToolRisk;always_ask:boolean}[];/** Part of the app: my-files and web-search. */built_in?:boolean;saved:string[];agents:string[]}
+export type WebProvider='wikipedia'|'tavily'|'brave';
+export interface KnowledgeSource {id:number;path:string;folder:boolean;files:number;problems:[string,string][];missing:boolean}
+export interface Knowledge {sources:KnowledgeSource[];files:number;progress:{done:number;total:number;file:string}|null;provider:WebProvider;keys:WebProvider[];files_agents:string[];web_agents:string[]}
+export interface KnowledgeHit {file:string;path:string;part:number;parts:number;modified_ms:number;text:string}
+export interface FoundTool {name:string;title:string;publisher:string;description:string;version:string;link:string;command:string;args:string[];fields:ToolField[];blocked:string;online:boolean;weekly_downloads:number|null}
 export interface ToolSpec {name:string;group:string;description:string;input_schema:string;risk:ToolRisk}
 export type ToolCallStatus='awaiting_approval'|'approved'|'rejected'|'succeeded'|'failed';
 export interface ToolCall {id:string;tool:string;arguments:string;risk:ToolRisk;thought:string;status:ToolCallStatus;result:string;at_ms:number}

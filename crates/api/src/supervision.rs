@@ -160,7 +160,13 @@ impl Service {
         let mut next = s.workspace.clone();
         drop(s);
         let mut changed = false;
-        let jobs = if let Some(run) = next.runs.iter_mut().find(|r| !r.status.terminal()) {
+        // One run works at a time: the oldest that can make progress. Paused and
+        // interrupted runs wait for the user and must not hold back newer runs.
+        let jobs = if let Some(run) = next
+            .runs
+            .iter_mut()
+            .find(|r| matches!(r.status, RunStatus::Running | RunStatus::Stopping))
+        {
             let sequence = run.event_sequence;
             let status = run.status;
             let jobs = engine::dispatch_with_capacity(run, Some(available), now(), capacity);

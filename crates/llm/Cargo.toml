@@ -9,6 +9,7 @@ engine = ["models/engine"]
 
 [dependencies]
 domain = { path = "../domain" }
+observability = { path = "../observability" }
 models = { path = "../models", default-features = false }
 tokio.workspace = true
 serde_json.workspace = true

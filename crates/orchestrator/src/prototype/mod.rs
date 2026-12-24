@@ -83,6 +83,7 @@ pub fn seed() -> Workspace {
             document_id: None,
             instructions: String::new(),
             retry_limit: None,
+            text_only: false, tool_group: None,
         }
     };
     Workspace {
@@ -369,9 +370,6 @@ pub fn launch(
     prompt: &str,
     now: u64,
 ) -> Result<String, String> {
-    if w.runs.iter().any(|r| !r.status.terminal()) {
-        return Err("Finish, stop or recover the current run before starting another.".into());
-    }
     if w.runs.len() >= 100 {
         return Err("History is full (100 runs). Export and archive completed runs first.".into());
     }
@@ -395,6 +393,18 @@ pub(crate) fn start_run(
     prompt: &str,
     now: u64,
 ) -> Result<String, String> {
+    if let Some(r) = w.runs.iter().find(|r| !r.status.terminal()) {
+        let state = match r.status {
+            RunStatus::Interrupted => "was interrupted when the app closed",
+            RunStatus::Paused => "is paused",
+            RunStatus::Stopping => "is stopping",
+            _ => "is still running",
+        };
+        return Err(format!(
+            "Only one run can be open at a time, and “{}” {state}. Open it from Workflows → Active runs, then finish, recover or discard it before starting another.",
+            r.name
+        ));
+    }
     validate_workflow(wf, &w.agents)?;
     for task in &wf.tasks {
         if let Some(id) = &task.document_id {
@@ -452,6 +462,7 @@ pub(crate) fn start_run(
                 wait: None,
                 remote: None,
                 tool_loop: None,
+                earlier_agents_tokens: 0,
                 document: d.document_id.as_ref().map(|id| DocumentAccess {
                     request: DocumentRequest {
                         id: Uuid::new_v4().to_string(),
@@ -664,6 +675,15 @@ pub fn interrupt_on_restart(w: &mut Workspace, now: u64) {
         };
         if stopping && !unresolved_stop {
             run.finished_at = Some(now);
+        } else if !stopping && run.tasks.iter().all(|t| t.status.terminal()) && !run.tasks.iter().any(remote::pending) {
+            // Nothing was in progress: close the run normally instead of leaving
+            // it interrupted. A supervised run whose results still need review
+            // stays interrupted so the user can recover it.
+            run.status = RunStatus::Running;
+            settle(run, now);
+            if !run.status.terminal() {
+                run.status = RunStatus::Interrupted;
+            }
         }
         deadlock::release_finished(run, now);
         event(run, now, "restart", None, "No automatic replay. Unfinished model calls are recorded as uncertain; external runtime may still be finishing them.".into());
@@ -690,6 +710,25 @@ fn failed(run: &mut Run, i: usize, reason: String, now: u64) {
         Some(run.tasks[i].definition.id.clone()),
         reason,
     );
+}
+/// Smallest reply limit for a supervised step or a PC action: room for a page
+/// or two of text. A higher limit in Settings wins.
+pub const WORK_OUTPUT_TOKENS: u32 = 1536;
+
+/// Tokens one agent has used or reserved in this run (not counting what
+/// earlier agents spent on tasks that were later given to it).
+pub fn agent_spend(run: &Run, agent_id: &str) -> u64 {
+    run.tasks
+        .iter()
+        .filter(|t| t.agent.id == agent_id)
+        .map(|t| (t.tokens + t.uncertain_tokens).saturating_sub(t.earlier_agents_tokens) + t.reserved_tokens)
+        .sum()
+}
+
+/// A cautious token estimate for text sent to a model (about 3 characters per
+/// token; code, JSON and non-English text use more tokens than prose).
+pub fn estimate_tokens(chars: usize) -> u64 {
+    (chars as u64).div_ceil(3)
 }
 pub fn settle(run: &mut Run, now: u64) {
     deadlock::release_finished(run, now);
@@ -889,12 +928,7 @@ pub fn dispatch_with_capacity(
             }
             let is_tool = !is_read && !reattach && agent_tools::ready_call(&run.tasks[i]).is_some();
             if !is_read && !reattach && !is_tool {
-                let agent_spend: u64 = run
-                    .tasks
-                    .iter()
-                    .filter(|t| t.agent.id == agent.id)
-                    .map(|t| t.tokens + t.uncertain_tokens + t.reserved_tokens)
-                    .sum();
+                let agent_spend = agent_spend(run, &agent.id);
                 let reserve = run.settings.step_tokens;
                 if run.tokens() + run.uncertain() + run.reserved() + reserve
                     > run.settings.token_budget
@@ -904,8 +938,14 @@ pub fn dispatch_with_capacity(
                         failed(
                             run,
                             i,
-                            "Token budget cannot admit another step (including uncertain usage)."
-                                .into(),
+                            format!(
+                                "Out of tokens: {} has {} of its {} tokens left and the run has {} of {}, but a step needs at least {reserve}. Raise the agent's token budget or “Shared tokens per run” in Settings.",
+                                agent.name,
+                                agent.token_budget.saturating_sub(agent_spend),
+                                agent.token_budget,
+                                run.settings.token_budget.saturating_sub(run.tokens() + run.uncertain() + run.reserved()),
+                                run.settings.token_budget
+                            ),
                             now,
                         );
                     } else {
@@ -1035,11 +1075,48 @@ pub fn dispatch_with_capacity(
             };
             (
                 agent_tools::prompt(run, i, &with_context),
-                agent_tools::reply_schema(&agent_tools::allowed(run, &run.tasks[i].agent)),
+                agent_tools::reply_schema(&agent_tools::for_task(run, &run.tasks[i].definition, &run.tasks[i].agent)),
                 agent_tools::system(&run.tasks[i].agent),
                 agent_tools::image_for_turn(&run.tasks[i]),
             )
         });
+        // A planned step may have to write (or type) a whole document in one
+        // reply; the model stops by itself when it is done.
+        let output_tokens = if run.supervision.is_some() || tool_turn.is_some() {
+            run.settings.output_tokens.max(WORK_OUTPUT_TOKENS)
+        } else {
+            run.settings.output_tokens
+        };
+        // Reserve what this call can really use: its prompt plus the longest
+        // reply, never less than the configured per-step reservation.
+        let need = if is_read || reattach || is_tool {
+            0
+        } else {
+            let chars = match &tool_turn {
+                Some((prompt, _, system, _)) => prompt.len() + system.len(),
+                None => base_prompt.len() + context.len() + run.tasks[i].agent.instructions.len(),
+            };
+            run.settings.step_tokens.max(estimate_tokens(chars) + u64::from(output_tokens))
+        };
+        if need > run.settings.step_tokens {
+            let agent = run.tasks[i].agent.clone();
+            let agent_spend = agent_spend(run, &agent.id);
+            let run_spend = run.tokens() + run.uncertain() + run.reserved();
+            if run_spend + need > run.settings.token_budget || agent_spend + need > agent.token_budget {
+                let why = format!(
+                    "The next call needs about {need} tokens, but only {} are left in this run's budget and {} in {}'s budget. Raise them in Settings (Shared tokens per run) or on the agent (token budget).",
+                    run.settings.token_budget.saturating_sub(run_spend),
+                    agent.token_budget.saturating_sub(agent_spend),
+                    agent.name
+                );
+                if active == 0 {
+                    failed(run, i, why, now);
+                } else {
+                    waiting(run, i, WaitKind::Tokens, format!("Waiting for token reservations to settle. {why}"), now);
+                }
+                continue;
+            }
+        }
         let t = &mut run.tasks[i];
         t.status = TaskStatus::Running;
         t.attempts += 1;
@@ -1047,11 +1124,7 @@ pub fn dispatch_with_capacity(
             t.model_attempts += 1;
         }
         t.last_served = run.clock;
-        t.reserved_tokens = if is_read || reattach || is_tool {
-            0
-        } else {
-            run.settings.step_tokens
-        };
+        t.reserved_tokens = need;
         let attempt_id = Uuid::new_v4().to_string();
         t.attempt_id = Some(attempt_id.clone());
         if !is_read && !reattach && remote::is_a2a(t, run.settings.mode) {
@@ -1084,7 +1157,7 @@ pub fn dispatch_with_capacity(
             prompt,
             context,
             step: t.completed_steps + 1,
-            settings: run.settings.clone(),
+            settings: Settings { output_tokens, ..run.settings.clone() },
             fail_demo: !is_read && !is_tool && t.definition.fail_once && t.model_attempts == 1,
             response_schema,
             images,
@@ -1292,7 +1365,10 @@ fn finish_attempt(
         Some(n) => t.tokens += n,
         None => t.uncertain_tokens += reserved,
     }
+    // Using more than the estimate matters only when it breaks a budget.
     let overrun = result.tokens.is_some_and(|n| n > reserved);
+    let agent_id = t.agent.id.clone();
+    let agent_budget = t.agent.token_budget;
     if run.status == RunStatus::Stopping {
         t.status = TaskStatus::Cancelled;
     } else if let Some(error) = result.error {
@@ -1363,7 +1439,13 @@ fn finish_attempt(
             ),
         );
     }
-    if overrun {
+    let agent_spend = agent_spend(run, &agent_id);
+    let over_budget = run.tokens() + run.uncertain() + run.reserved() > run.settings.token_budget
+        || agent_spend > agent_budget;
+    if overrun && !over_budget {
+        event(run, now, "usage_above_estimate", Some(job.task_id.clone()), format!("The call used {} tokens, more than the {reserved} reserved; the budgets still have room, so work continues.", result.tokens.unwrap_or(0)));
+    }
+    if overrun && over_budget {
         run.status = if run.status == RunStatus::Stopping {
             RunStatus::Stopping
         } else {

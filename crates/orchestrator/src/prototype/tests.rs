@@ -318,24 +318,42 @@ fn unknown_usage_is_not_free_and_is_not_automatically_retried() {
     assert_eq!(t.retries, 0);
 }
 #[test]
-fn real_usage_overrun_is_recorded_and_pauses_dispatch() {
+fn real_usage_overrun_is_recorded_and_pauses_dispatch_only_past_the_budget() {
+    // Above the estimate but within budget: recorded, work continues.
     let mut w = launched();
     let r = w.runs.last_mut().unwrap();
     let jobs = dispatch(r, None, 1);
-    let n = r.settings.step_tokens + 50;
-    complete(
-        r,
-        &jobs[0],
-        StepResult {
-            text: "output".into(),
-            tokens: Some(n),
-            error: None,
-        },
-        2,
-    );
+    let n = jobs[0].settings.step_tokens + 50;
+    complete(r, &jobs[0], StepResult { text: "output".into(), tokens: Some(n), error: None }, 2);
+    assert_eq!(r.status, RunStatus::Running);
+    assert_eq!(r.tokens(), n);
+    assert!(r.events.iter().any(|e| e.kind == "usage_above_estimate"));
+    // Past the run's budget: recorded and new dispatch pauses.
+    let mut w = launched();
+    let r = w.runs.last_mut().unwrap();
+    let jobs = dispatch(r, None, 1);
+    let n = r.settings.token_budget + 1;
+    complete(r, &jobs[0], StepResult { text: "output".into(), tokens: Some(n), error: None }, 2);
     assert_eq!(r.status, RunStatus::Paused);
     assert_eq!(r.tokens(), n);
     assert!(dispatch(r, None, 3).is_empty());
+}
+
+#[test]
+fn a_large_prompt_reserves_what_it_can_use() {
+    let mut w = launched();
+    let r = w.runs.last_mut().unwrap();
+    r.prompt = "x".repeat(30_000);
+    let jobs = dispatch(r, None, 1);
+    let reserved: u64 = r.tasks.iter().map(|t| t.reserved_tokens).max().unwrap();
+    assert!(!jobs.is_empty());
+    assert!(reserved >= estimate_tokens(30_000), "{reserved}");
+    // A prompt larger than the whole budget is refused with a clear reason.
+    let mut w = launched();
+    let r = w.runs.last_mut().unwrap();
+    r.prompt = "x".repeat((r.settings.token_budget * 4) as usize);
+    assert!(dispatch(r, None, 1).is_empty());
+    assert!(r.tasks.iter().any(|t| t.wait_reason.contains("Shared tokens per run")), "{:?}", r.tasks.iter().map(|t| &t.wait_reason).collect::<Vec<_>>());
 }
 #[test]
 fn agent_versions_are_pinned_and_same_agent_is_serial() {
@@ -416,4 +434,18 @@ fn planner_and_builtin_model_rules() {
     json.as_object_mut().unwrap().remove("local_model_id");
     let old: Agent = serde_json::from_value(json).unwrap();
     assert!(!old.supervisor && old.local_model_id.is_none());
+}
+
+#[test]
+fn restart_closes_a_run_with_nothing_left_to_do() {
+    let mut w = launched();
+    for t in &mut w.runs[0].tasks {
+        t.status = TaskStatus::Failed;
+    }
+    interrupt_on_restart(&mut w, 5);
+    assert!(w.runs[0].status.terminal(), "{:?}", w.runs[0].status);
+    // A run with unfinished work still waits for the user.
+    let mut w = launched();
+    interrupt_on_restart(&mut w, 5);
+    assert_eq!(w.runs[0].status, RunStatus::Interrupted);
 }

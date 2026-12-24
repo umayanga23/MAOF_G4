@@ -149,14 +149,14 @@ export function runView(run: Run, now: number, send: (c: import('../app/workspac
     const call = t.tool_loop?.pending;
     if (call && call.status === 'awaiting_approval') {
       const args = call.arguments.length > 240 ? `${call.arguments.slice(0, 240)}…` : call.arguments;
-      return { key: `${t.definition.id}:tool:${call.id}`, title: `${t.agent.name} wants to ${call.tool.replace(/_/g, ' ')}${call.risk === 'destructive' ? ' (destructive)' : ''}`, detail: `${call.thought ? `“${call.thought}” · ` : ''}${args}`, approveLabel: 'Allow this action', approve: () => decide(true), reject: () => decide(false) };
+      return { key: `${t.definition.id}:tool:${call.id}`, title: `${t.agent.name} wants to ${call.tool.includes('__') ? `use ${call.tool.replace('__', ': ').replace(/_/g, ' ')}` : `${call.tool.replace(/_/g, ' ')}${call.risk === 'destructive' ? ' (destructive)' : ''}`}`, detail: `${call.thought ? `“${call.thought}” · ` : ''}${args}`, approveLabel: 'Allow this action', approve: () => decide(true), reject: () => decide(false) };
     }
     const words = t.output.trim() ? t.output.trim().split(/\s+/).length : 0;
     return { key: `${t.definition.id}:report`, title: `${t.agent.name} wants to save a report`, detail: `${t.definition.name} · ${words}-word report, saved in this run only`, approveLabel: 'Approve and save', approve: () => decide(true), reject: () => decide(false) };
   });
   const status: RunView['status'] = pending.length && !['completed', 'failed', 'cancelled'].includes(run.status) ? 'approval' : (run.status as RunView['status']);
   const titles: Record<RunView['status'], string> = {
-    running: 'Running', paused: 'Paused', stopping: 'Stopping…', interrupted: 'Interrupted — recover it from Tasks',
+    running: 'Running', paused: 'Paused', stopping: 'Stopping…', interrupted: 'Interrupted — the app closed while this was running',
     approval: 'Waiting for your approval', completed: 'Run completed', failed: 'Run failed', cancelled: 'Run cancelled',
   };
   const elapsed = (run.finished_at ?? now) - run.started_at;

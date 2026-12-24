@@ -248,6 +248,7 @@ impl Writer {
                         let mut s = state.lock().await;
                         match &result {
                             Ok(()) => {
+                                crate::activity::after_commit(&s.workspace, &next);
                                 s.workspace =
                                     Arc::try_unwrap(next).unwrap_or_else(|w| (*w).clone());
                                 self.committed.fetch_add(1, Ordering::Relaxed);

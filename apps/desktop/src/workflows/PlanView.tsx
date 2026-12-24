@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ArrowLeft, Clock, GitFork, Play, ShieldCheck, Sparkles, X } from 'lucide-react';
+import { ArrowLeft, Clock, GitFork, Play, ShieldCheck, Sparkles, Wrench, X } from 'lucide-react';
+import { ActivityFeed, DETAIL_LEVELS } from '../activity/ActivityFeed';
+import { WorkingNow } from '../activity/ActivityPage';
+import { useActivity } from '../activity/store';
 import { invoke } from '@tauri-apps/api/core';
 import { useWorkspace } from '../app/workspace';
-import type { Agent, Plan as SupervisorPlan, Run, Settings, Snapshot, Supervision, Task, Workflow } from '../types';
+import { loadToolServers } from '../tools/ToolsPage';
+import type { Agent, Plan as SupervisorPlan, Run, Settings, Snapshot, Supervision, Task, ToolServer, Workflow } from '../types';
 import { Canvas } from './Canvas';
 import { DEMO_PLAN, useDemoRun } from './demo';
 import { initials, kTokens, latestRun, planFromWorkflow, runView, type Plan, type RunView, type Step, type StepStatus } from './model';
@@ -21,7 +25,7 @@ export function Badge({ tone, children }: { tone: string; children: ReactNode })
 
 /** A plan suggested by a planner (supervisor) agent, shown as an unsaved workflow. */
 export type Supervised = { plan: SupervisorPlan; supervisor: string };
-type Props = { demo?: boolean; workflow?: Workflow; supervised?: Supervised; prompt: string; onBack: () => void };
+type Props = { demo?: boolean; workflow?: Workflow; supervised?: Supervised; prompt: string; onBack: () => void; /** Show this existing run. */ initialRunId?: string; onFindTool?: (query: string) => void; /** Ask the planner again, for example after adding a tool. */ onReplan?: () => void; planning?: boolean };
 
 const ACTION_LABEL: Record<string, string> = { ask_user: 'Asked you', continue: 'Continue', retry: 'Retry', reassign: 'Reassign', add_task: 'Added a task', finish: 'Finish', abort: 'Abort' };
 
@@ -36,15 +40,16 @@ function workflowFromPlan(s: Supervised): Workflow {
   };
 }
 
-export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack }: Props) {
+export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack, initialRunId, onFindTool, onReplan, planning }: Props) {
   const { snapshot, send, busy } = useWorkspace();
   const planned = useMemo(() => (supervised ? workflowFromPlan(supervised) : undefined), [supervised]);
   const workflow = saved_ ?? planned;
-  const [runId, setRunId] = useState<string>();
+  const [runId, setRunId] = useState<string | undefined>(initialRunId);
   const [mode, setMode] = useState<'plan' | 'canvas'>('plan');
   const [draft, setDraft] = useState<Workflow | undefined>(workflow);
   const [selected, setSelected] = useState<string>();
-  const [showRun, setShowRun] = useState(false);
+  const [showRun, setShowRun] = useState(!!initialRunId);
+  const [panel, setPanel] = useState<'talk' | 'details'>('talk');
   const [now, setNow] = useState(Date.now());
   const demoRun = useDemoRun();
 
@@ -56,7 +61,7 @@ export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack }:
 
   const settings = snapshot?.workspace.settings;
   const agents = snapshot?.workspace.agents ?? [];
-  const run: Run | undefined = supervised
+  const run: Run | undefined = supervised || runId
     ? snapshot?.workspace.runs.find(r => r.id === runId)
     : workflow && snapshot ? latestRun(snapshot.workspace.runs, workflow) : undefined;
   // While a supervised run is shown, draw its live tasks: the supervisor may reassign or add steps.
@@ -85,13 +90,14 @@ export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack }:
   const current = steps.find(s => s.id === selected) ?? steps.find(s => s.instructions) ?? steps[0];
   const [tone, label] = view ? RUN_TONE[view.status] : ['idle', 'Draft'];
 
+  const planned_ = (id: string) => supervised?.plan.tasks.find(p => p.id === id);
   const start = async () => {
     if (demo) { demoRun.start(); return; }
     if (supervised && draft) {
       const before = new Set(snapshot?.workspace.runs.map(r => r.id));
       const plan: SupervisorPlan = {
         ...supervised.plan,
-        tasks: draft.tasks.map(t => ({ id: t.id, name: t.name, agent_id: t.agent_id, instructions: t.instructions ?? '', dependencies: t.dependencies, retry_limit: t.retry_limit ?? null, uses_pc: !!supervised.plan.tasks.find(p => p.id === t.id)?.uses_pc })),
+        tasks: draft.tasks.map(t => ({ id: t.id, name: t.name, agent_id: t.agent_id, instructions: t.instructions ?? '', dependencies: t.dependencies, retry_limit: t.retry_limit ?? null, uses_pc: !!planned_(t.id)?.uses_pc, tool: planned_(t.id)?.tool ?? null })),
       };
       if (!(await send({ type: 'launch_plan', plan, prompt }))) return;
       const runs = await invoke<Snapshot>('snapshot').then(s => s.workspace.runs).catch(() => [] as Run[]);
@@ -106,12 +112,44 @@ export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack }:
   const save = () => { if (draft) void send({ type: 'save_workflow', workflow: draft }); };
   const updateTask = (id: string, change: Partial<Task>) => setDraft(d => d && { ...d, tasks: d.tasks.map(t => (t.id === id ? { ...t, ...change } : t)) });
   // Steps the planner says must act on the PC, given to an agent that cannot.
+  const toolsOf = (agentId: string) => agents.find(a => a.id === agentId)?.tools ?? [];
   const needsPc = !view && supervised && draft
-    ? draft.tasks.filter(t => supervised.plan.tasks.find(p => p.id === t.id)?.uses_pc && !agents.find(a => a.id === t.agent_id)?.tools?.length)
+    ? draft.tasks.filter(t => planned_(t.id)?.uses_pc && !planned_(t.id)?.tool && !toolsOf(t.agent_id).some(x => !x.startsWith('mcp:')))
     : [];
+  const needsTool = !view && supervised && draft
+    ? draft.tasks.filter(t => { const tool = planned_(t.id)?.tool; return tool && !toolsOf(t.agent_id).includes(tool); })
+    : [];
+  const stuck = (needsPc.length > 0 || needsTool.length > 0) && settings?.mode !== 'demo';
+  // Tools the planner misses. One that is already installed only has to be given to an agent.
+  const missing = !view && settings?.mode !== 'demo' ? supervised?.plan.missing_tools ?? [] : [];
+  const [servers, setServers] = useState<ToolServer[]>([]);
+  const agentTools = agents.map(a => `${a.id}:${a.tools?.join() ?? ''}`).join('|');
+  useEffect(() => { if (missing.length || needsTool.length) void loadToolServers().then(setServers).catch(() => setServers([])); }, [missing.length, needsTool.length, agentTools]);
+  const installed = (term: string) => servers.find(s => s.enabled && term.split(' ').some(w => w.length > 2 && `${s.id} ${s.name} ${s.registry_name}`.toLowerCase().includes(w)));
+  const giveTool = async (server: string, agentId: string) => {
+    const a = agents.find(x => x.id === agentId);
+    if (a) await send({ type: 'save_agent', agent: { ...a, tools: [...(a.tools ?? []).filter(t => t !== server), server] } });
+  };
+  // Only one run can be open: offer to clear the old one here instead of refusing.
+  const blocker = !demo && !view ? snapshot?.workspace.runs.find(r => !['completed', 'failed', 'cancelled'].includes(r.status)) : undefined;
+  const [clearing, setClearing] = useState(false);
+  const replaceBlocker = async () => {
+    if (!blocker) return;
+    setClearing(true);
+    try {
+      if (!(await send({ type: 'control', run_id: blocker.id, action: 'stop' }))) return;
+      // An agent in the middle of a reply is given a moment to end.
+      for (let i = 0; i < 40; i++) {
+        const runs = await invoke<Snapshot>('snapshot').then(s => s.workspace.runs).catch(() => undefined);
+        const old = runs?.find(r => r.id === blocker.id);
+        if (runs && (!old || ['completed', 'failed', 'cancelled'].includes(old.status))) { await start(); return; }
+        await new Promise(done => window.setTimeout(done, 500));
+      }
+    } finally { setClearing(false); }
+  };
   const allowPc = (agentId: string) => {
     const a = agents.find(x => x.id === agentId);
-    if (a) void send({ type: 'save_agent', agent: { ...a, tools: ['desktop'] } });
+    if (a) void send({ type: 'save_agent', agent: { ...a, tools: [...(a.tools ?? []), 'desktop'] } });
   };
 
   return (
@@ -127,9 +165,25 @@ export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack }:
           <button type="button" role="tab" aria-selected={mode === 'canvas'} onClick={() => setMode('canvas')}>Canvas</button>
         </div>
         {!supervised && <button type="button" className="wf-btn wf-btn-outline" onClick={save} disabled={demo || !dirty || busy}>Save</button>}
-        {!view && <button type="button" className="wf-btn wf-btn-primary" onClick={() => void start()} disabled={busy || plan.valid !== true || dirty || (needsPc.length > 0 && settings?.mode !== 'demo')} title={dirty ? 'Save your changes before running' : needsPc.length ? 'A PC step has no agent that can operate the PC' : undefined}>Run</button>}
+        {!view && <button type="button" className="wf-btn wf-btn-primary" onClick={() => void start()} disabled={busy || clearing || !!blocker || plan.valid !== true || dirty || stuck} title={blocker ? 'Another run is still open' : dirty ? 'Save your changes before running' : needsPc.length ? 'A PC step has no agent that can operate the PC' : needsTool.length ? 'A step has no agent with the tool it needs' : undefined}>Run</button>}
       </div>
 
+      {blocker && (
+        <section className="wf-approval" role="alert">
+          <Clock size={20} strokeWidth={1.5} className="wf-approval-icon" />
+          <div className="wf-grow">
+            <strong>{blocker.status === 'stopping' ? 'The earlier run is stopping' : 'An earlier run is still open'}</strong>
+            <p className="wf-small">
+              “{blocker.prompt.length > 100 ? `${blocker.prompt.slice(0, 100)}…` : blocker.prompt}” {blocker.status === 'interrupted' ? 'was interrupted when the app closed' : blocker.status === 'paused' ? 'is paused' : blocker.status === 'stopping' ? 'is waiting for an agent to finish its reply' : 'is still working'}. Only one run can be open at a time.
+            </p>
+          </div>
+          {blocker.status !== 'stopping' && (
+            <button type="button" className="wf-btn wf-btn-primary" disabled={busy || clearing || plan.valid !== true || dirty || stuck} onClick={() => void replaceBlocker()}>
+              {clearing ? 'Closing it…' : blocker.status === 'running' ? 'Stop it and run this' : 'Discard it and run this'}
+            </button>
+          )}
+        </section>
+      )}
       {needsPc.length > 0 && settings?.mode !== 'demo' && (
         <section className="wf-approval" role="alert">
           <ShieldCheck size={20} strokeWidth={1.5} className="wf-approval-icon" />
@@ -147,6 +201,35 @@ export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack }:
           ))}
         </section>
       )}
+      {needsTool.length > 0 && settings?.mode !== 'demo' && needsTool.map(t => {
+        const tool = planned_(t.id)!.tool!;
+        const label = servers.find(s => `mcp:${s.id}` === tool)?.name ?? tool.slice(4);
+        const who = agents.find(a => a.id === t.agent_id)?.name ?? 'That agent';
+        return (
+          <section key={t.id} className="wf-approval wf-slim" role="alert">
+            <Wrench size={20} strokeWidth={1.5} className="wf-approval-icon" />
+            <div className="wf-grow"><strong>{who} needs the {label} tool</strong><p className="wf-small">“{t.name}” works with {label}. Give it to {who}, or pick an agent that has it.</p></div>
+            <button type="button" className="wf-btn wf-btn-primary" disabled={busy} onClick={() => void giveTool(tool, t.agent_id)}>Give {who} this tool</button>
+          </section>
+        );
+      })}
+      {missing.map(term => {
+        const have = installed(term);
+        const given = !!have && agents.some(a => a.tools?.includes(`mcp:${have.id}`));
+        // Already part of this plan, under another name.
+        if (have && supervised?.plan.tasks.some(t => t.tool === `mcp:${have.id}`)) return null;
+        return (
+          <section key={term} className="wf-approval wf-slim">
+            <Wrench size={20} strokeWidth={1.5} className="wf-approval-icon" />
+            <div className="wf-grow">
+              <strong>{have ? `${have.name} is installed${given ? ' and ready' : ', but no agent has it'}` : `This would work better with a ${term} tool`}</strong>
+              <p className="wf-small">{given ? 'Plan again so the planner can use it.' : have ? 'Choose who may use it on the Tools page, then plan again.' : 'You do not have one yet. Look for one, then plan again. You can also run the plan as it is.'}</p>
+            </div>
+            {!given && onFindTool && <button type="button" className="wf-btn wf-btn-outline" onClick={() => onFindTool(have ? '' : term)}>{have ? 'Choose agents' : 'Find a tool'}</button>}
+            {onReplan && <button type="button" className={`wf-btn ${given ? 'wf-btn-primary' : 'wf-btn-ghost'}`} disabled={planning} onClick={onReplan}>{planning ? 'Planning…' : 'Plan again'}</button>}
+          </section>
+        );
+      })}
       {plan.demo && <p className="wf-demo-note">Sample plan from the design. Schedules, decisions, e-mail and HTTP steps are not in the engine yet, so its run is simulated here and calls no agents.</p>}
 
       {view ? (
@@ -155,7 +238,17 @@ export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack }:
             <div className="wf-row">
               <strong>{view.title}</strong>
               <span className="wf-small">{view.detail}</span>
-              {view.active
+              {view.active && run?.status === 'interrupted' && !demo
+                ? <span className="wf-push wf-row-tight">
+                    <button type="button" className="wf-btn wf-btn-outline" disabled={busy} title="Close this run. Nothing more is sent to the agents." onClick={() => void send({ type: 'control', run_id: run.id, action: 'stop' })}>Discard</button>
+                    <button type="button" className="wf-btn wf-btn-primary" disabled={busy} title="Get the unfinished steps ready again; then press Resume" onClick={() => void send({ type: 'control', run_id: run.id, action: 'recover' })}>Recover</button>
+                  </span>
+                : view.active && run?.status === 'paused' && !demo
+                ? <span className="wf-push wf-row-tight">
+                    <button type="button" className="wf-btn wf-btn-danger" onClick={stop}>Stop</button>
+                    <button type="button" className="wf-btn wf-btn-primary" disabled={busy} onClick={() => void send({ type: 'control', run_id: run.id, action: 'resume' })}>Resume</button>
+                  </span>
+                : view.active
                 ? <button type="button" className="wf-btn wf-btn-danger wf-push" onClick={stop}>Stop</button>
                 : <span className="wf-push wf-row-tight">
                     {!demo && <button type="button" className="wf-btn wf-btn-ghost" onClick={() => { setShowRun(false); setRunId(undefined); }}>Back to plan</button>}
@@ -191,9 +284,19 @@ export function PlanView({ demo, workflow: saved_, supervised, prompt, onBack }:
             ? <Timeline plan={plan} run={view} selected={view ? undefined : current?.id} onSelect={setSelected} />
             : <Canvas plan={plan} run={view} selected={view ? undefined : current?.id} onSelect={setSelected} />}
         </div>
-        <aside className="wf-card wf-inspector">
-          {view && run?.supervision ? (
-            <SupervisorPanel supervision={run.supervision} run={run} log={view.log} />
+        <aside className={`wf-card wf-inspector${view && run && !demo && panel === 'talk' ? ' wide' : ''}`}>
+          {view && run && !demo ? (
+            <>
+              <div className="wf-segmented wf-panel-tabs" role="tablist" aria-label="Run panel">
+                <button type="button" role="tab" aria-selected={panel === 'talk'} onClick={() => setPanel('talk')}>Conversation</button>
+                <button type="button" role="tab" aria-selected={panel === 'details'} onClick={() => setPanel('details')}>{run.supervision ? 'Supervisor' : 'Run log'}</button>
+              </div>
+              {panel === 'talk'
+                ? <RunConversation runId={run.id} />
+                : run.supervision
+                ? <SupervisorPanel supervision={run.supervision} run={run} log={view.log} />
+                : <div className="wf-log">{view.log.length ? view.log.map((line, i) => <p key={i}>{line}</p>) : <p>Waiting for the first event…</p>}</div>}
+            </>
           ) : view ? (
             <>
               <h2 className="wf-inspector-head">Run log</h2>
@@ -394,6 +497,24 @@ function Toggle({ label, hint, checked, disabled, onChange }: { label: string; h
   );
 }
 
+/** This run's activity: who asked whom, what they answered, what the PC did. */
+function RunConversation({ runId }: { runId: string }) {
+  const { entries } = useActivity();
+  const [all, setAll] = useState(false);
+  const levels = DETAIL_LEVELS[all ? 'everything' : 'important']!;
+  const mine = useMemo(() => entries.filter(e => e.run_id === runId && levels.includes(e.level)), [entries, runId, levels]);
+  return (
+    <div className="wf-talk">
+      <WorkingNow runId={runId} />
+      <div className="ac-run-tools">
+        <label><input type="checkbox" checked={all} onChange={e => setAll(e.target.checked)} />Show technical details</label>
+      </div>
+      <ActivityFeed className="ac-run-feed" entries={mine} showRun={false}
+        empty="No messages yet. When the first step starts, you will see who was asked to do what — and their answers — here." />
+    </div>
+  );
+}
+
 /** What the supervisor received (status reports) and decided, newest first. */
 function SupervisorPanel({ supervision: s, run, log }: { supervision: Supervision; run: Run; log: string[] }) {
   const name = (id: string | null) => (id ? s.team.find(a => a.id === id)?.name ?? id : '');
@@ -421,7 +542,7 @@ function SupervisorPanel({ supervision: s, run, log }: { supervision: Supervisio
         {!s.decisions.length && <p className="wf-small">No results yet. Each finished or failed step is reported to the supervisor, which decides what happens next.</p>}
         {run.tasks.some(t => t.tool_loop?.calls.length || t.tool_loop?.pending) && (
           <details className="wf-sv-outputs" open>
-            <summary>PC actions</summary>
+            <summary>Tool actions</summary>
             {run.tasks.filter(t => t.tool_loop?.calls.length || t.tool_loop?.pending).map(t => (
               <div key={t.definition.id} className="wf-tools">
                 <strong>{t.definition.name}</strong><span className="wf-small"> · {t.agent.name}</span>

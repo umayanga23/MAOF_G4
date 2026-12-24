@@ -8,7 +8,7 @@ export type Command =
   | { type: 'launch_plan'; plan: Plan; prompt: string }
   | { type: 'answer_supervisor'; run_id: string; answer: string }
   | { type: 'save_agent'; agent: Agent }
-  | { type: 'control'; run_id: string; action: 'pause' | 'resume' | 'stop' }
+  | { type: 'control'; run_id: string; action: 'pause' | 'resume' | 'stop' | 'recover' }
   | { type: 'approve'; run_id: string; task_id: string; allow: boolean }
   | { type: 'approve_document'; run_id: string; task_id: string; request_id: string; allow: boolean }
   | { type: 'save_workflow'; workflow: Workflow }

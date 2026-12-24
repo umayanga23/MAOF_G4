@@ -49,3 +49,5 @@
 .mx-toast.visible{opacity:1;transform:none}
 .mx-toast.error{background:var(--status-failed)}
 @media (prefers-reduced-motion:reduce){.mx-toast{transition:none}}
+.mx-keep[hidden]{display:none}
+.mx-keep{height:100%}

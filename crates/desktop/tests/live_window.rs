@@ -21,9 +21,12 @@ fn open_window(title: &'static str) {
         let class = w!("MaofDesktopTestWindow");
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0), ..Default::default() };
         RegisterClassW(&wc);
+        let (menu, file) = (CreateMenu().unwrap(), CreatePopupMenu().unwrap());
+        AppendMenuW(file, MF_STRING, 1, w!("Nothing")).unwrap();
+        AppendMenuW(menu, MF_POPUP, file.0 as usize, w!("&File")).unwrap();
         let title_w: Vec<u16> = title.encode_utf16().chain([0]).collect();
         let hwnd = CreateWindowExW(Default::default(), class, windows::core::PCWSTR(title_w.as_ptr()), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            100, 100, 700, 400, None, None, None, None).unwrap();
+            100, 100, 700, 400, None, Some(menu), None, None).unwrap();
         CreateWindowExW(Default::default(), w!("EDIT"), w!("MAOF OCR CHECK 4821"), WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_MULTILINE as u32),
             20, 20, 640, 300, Some(hwnd), None, None, None).unwrap();
         let mut msg = MSG::default();
@@ -32,6 +35,28 @@ fn open_window(title: &'static str) {
             DispatchMessageW(&msg);
         }
     });
+}
+
+/// Types with real keystrokes, so it takes the keyboard for a few seconds.
+/// Run it on purpose: cargo test -p desktop --test live_window -- --ignored
+#[test]
+#[ignore = "takes over the keyboard"]
+fn typed_text_reaches_the_text_area_not_the_menu() {
+    let title: &'static str = Box::leak(format!("MAOF typing test {}", std::process::id()).into_boxed_str());
+    open_window(title);
+    let dir = std::env::temp_dir().join(format!("maof-desktop-typing-{}", std::process::id()));
+    let c = Controller::open(&dir).unwrap();
+    let found = ok(c.call("test", "wait_for_window", &json!({"title": title, "timeout_ms": 5000}), false));
+    let win = found["window"]["window"].as_str().unwrap().to_owned();
+    // From the background, as an agent finds it; no field has focus yet.
+    ok(c.call("test", "minimize_window", &json!({"window": win}), false));
+    let typed = ok(c.call("test", "type_text", &json!({"window": win, "text": "first 5000 "}), false));
+    assert_eq!(typed["verified"], true, "{typed}");
+    // An active menu bar must not swallow the text.
+    ok(c.call("test", "send_shortcut", &json!({"window": win, "shortcut": "Alt"}), false));
+    let typed = ok(c.call("test", "type_text", &json!({"window": win, "text": "then 6000"}), false));
+    assert_eq!(typed["verified"], true, "{typed}");
+    ok(c.call("test", "close_window", &json!({"window": win}), true));
 }
 
 fn ok(r: desktop::Reply) -> Value {

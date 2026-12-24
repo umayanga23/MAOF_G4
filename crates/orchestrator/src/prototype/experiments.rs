@@ -202,6 +202,7 @@ fn simulate(config: &Config, input: &[Input], trial: u32, policy: Policy) -> Res
                 document_id: None,
                 instructions: String::new(),
                 retry_limit: None,
+                text_only: false, tool_group: None,
             })
             .collect(),
     }];

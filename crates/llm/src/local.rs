@@ -155,11 +155,34 @@ async fn builtin(job: &Job, model_id: &str) -> StepResult {
         },
     };
     match engine.generate(request, Default::default()).await {
-        Ok(g) => StepResult {
+        Ok(g) => {
+            use observability::activity::{Entry, Kind, Level};
+            let load = if g.load_ms > 0 { format!("Loaded the model in {:.1} s. ", g.load_ms as f64 / 1000.0) } else { String::new() };
+            Entry::new(Level::Debug, Kind::Thinking, format!("How {}'s model worked", job.agent.name))
+                .run(&job.run_id, "")
+                .from(job.agent.name.clone())
+                .body(format!(
+                    "{load}Read {} prompt tokens in {:.1} s, wrote {} tokens in {:.1} s ({:.1} tokens per second).",
+                    g.prompt_tokens,
+                    g.prompt_ms as f64 / 1000.0,
+                    g.completion_tokens,
+                    g.generate_ms as f64 / 1000.0,
+                    g.tokens_per_second
+                ))
+                .record();
+            if !g.complete {
+                Entry::new(Level::Warning, Kind::Thinking, format!("{}'s reply was cut off at its length limit", job.agent.name))
+                    .run(&job.run_id, "")
+                    .from(job.agent.name.clone())
+                    .body("The text may end in the middle. Raise the reply limit in Settings, or ask for a shorter result.")
+                    .record();
+            }
+            StepResult {
             tokens: Some(g.prompt_tokens + g.completion_tokens),
             text: g.text,
             error: None,
-        },
+            }
+        }
         // Local and free: tokens are known even on failure (nothing billed).
         Err(e) => not_sent(e),
     }

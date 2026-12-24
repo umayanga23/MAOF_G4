@@ -372,3 +372,19 @@ async fn duplicate_driver_cannot_dispatch_and_stale_failure_cannot_settle_twice(
     let _ = driver.await;
     assert!(!service.snapshot().await.runtime.driver_running);
 }
+
+#[tokio::test]
+async fn a_second_run_is_refused_with_the_name_of_the_open_one() {
+    let (_path, service) = open();
+    launch(&service, 1).await;
+    let first = service.snapshot().await.workspace.runs[0].clone();
+    service
+        .command(Command::Control { run_id: first.id.clone(), action: "pause".into() })
+        .await
+        .unwrap();
+    let error = service
+        .command(Command::Launch { workflow_id: "parallel-review".into(), prompt: "second".into() })
+        .await
+        .unwrap_err();
+    assert!(error.contains(&first.name) && error.contains("is paused"), "{error}");
+}

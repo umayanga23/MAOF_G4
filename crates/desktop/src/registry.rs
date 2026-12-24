@@ -79,13 +79,17 @@ fn criteria_schema(extra: &[(&str, Value)]) -> Value {
     let mut props = vec![
         ("window", window_p()),
         ("name", str_p("Exact accessible name (case-insensitive).")),
-        ("name_contains", str_p("Part of the accessible name.")),
+        ("name_contains", str_p("Part of the accessible name, or empty for any.")),
         ("automation_id", str_p("Exact UI Automation AutomationId.")),
-        ("control_type", str_p("UIA control type, e.g. Button, Edit, Document, MenuItem, ListItem, CheckBox.")),
+        ("control_type", str_p("UIA control type, e.g. Button, Edit, Document, MenuItem, ListItem, CheckBox; or empty for any.")),
         ("class_name", str_p("Exact class name.")),
     ];
     props.extend(extra.iter().cloned());
-    obj(&props, &["window"])
+    let mut schema = obj(&props, &["window"]);
+    // Agents only fill the arguments they are asked for: without these two a
+    // search could never say what it is looking for.
+    schema["x-agent-required"] = json!(["window", "control_type", "name_contains"]);
+    schema
 }
 
 /// Capability group of a tool, so agents can be given a subset
@@ -153,6 +157,20 @@ pub fn tools() -> &'static [Tool] {
             None => Ok(None),
         }
     }
+    /// Focuses the window text is meant for. Typing never goes ahead when that
+    /// window could not be brought to the front: it would land somewhere else.
+    fn typing_window(a: &Value, c: &Ctx) -> Result<(), ToolError> {
+        match focus_if(a, c)? {
+            Some(false) => Err(ToolError::new("FocusFailed", "The window could not be brought to the front, so nothing was typed. Try focus_window, then try again.")),
+            Some(true) => uia::ready_to_type(&win(a, c)?),
+            None => Ok(()),
+        }
+    }
+    /// Marks arguments that agents must always give (see the agent tool loop).
+    fn for_agents(mut schema: Value, names: &[&str]) -> Value {
+        schema["x-agent-required"] = json!(names);
+        schema
+    }
     fn shot(a: &Value, c: &Ctx) -> Result<capture::Shot, ToolError> {
         if s(a, "window").is_some() {
             capture::window(&win(a, c)?)
@@ -184,7 +202,7 @@ pub fn tools() -> &'static [Tool] {
     TOOLS.get_or_init(|| vec![
         // ---------------- applications
         Tool { name: "list_installed_applications", risk: Observe,
-            description: "List installed applications found on this PC (Start menu apps including Store apps, and installed programs). Returns application IDs usable with launch_application.",
+            description: "List installed applications found on this PC (Start menu apps including Store apps, and installed programs). Returns application IDs usable with launch_application. The list is long and may be shortened; to find one app by name, use search_applications instead.",
             schema: || obj(&[("limit", int_p("Maximum results (default 200)."))], &[]),
             handler: |a, _| Ok(apps::list(limit(a, 200, 2000))) },
         Tool { name: "search_applications", risk: Observe,
@@ -294,7 +312,7 @@ pub fn tools() -> &'static [Tool] {
                 Ok(json!({"window": t["window"], "elements": out}))
             } },
         Tool { name: "find_element", risk: Observe,
-            description: "Search a window for controls matching the criteria (name, name_contains, automation_id, control_type, class_name). Returns matching element IDs.",
+            description: "Search a window for controls matching the criteria, leaving unused ones empty, e.g. control_type Edit or Document for text fields (name, name_contains, automation_id, control_type, class_name). Returns matching element IDs.",
             schema: || criteria_schema(&[("limit", int_p("Default 10."))]),
             handler: |a, c| uia::find(need(a, "window")?, &criteria(a), limit(a, 10, 200), c.policy) },
         Tool { name: "wait_for_element", risk: Observe,
@@ -328,17 +346,17 @@ pub fn tools() -> &'static [Tool] {
             schema: e_only, handler: |a, c| uia::properties(need(a, "element")?, c.policy) },
         // ---------------- text input
         Tool { name: "type_text", risk: Act,
-            description: "Type text. With 'element', types at the end of that control; without it, types into the control that has keyboard focus. Newlines press Enter. Verified by reading the text back.",
-            schema: || obj(&[("text", str_p("Text to type.")), ("element", element_p())], &["text"]),
+            description: "Type text into a window (its focused field, or its main text area when no field has focus). With 'element', types at the end of that control instead. Newlines press Enter. Verified by reading the text back.",
+            schema: || for_agents(obj(&[("text", str_p("Text to type.")), ("window", window_p()), ("element", element_p())], &["text"]), &["window"]),
             handler: |a, c| match s(a, "element") {
                 Some(e) => uia::write(e, text(a, "text")?, uia::Write::Type, c.policy),
-                None => uia::type_into_focused(text(a, "text")?, false, c.policy),
+                None => { typing_window(a, c)?; uia::type_into_focused(text(a, "text")?, false, c.policy) }
             } },
         Tool { name: "paste_text", risk: Act,
-            description: "Put text on the clipboard and paste it (fast for long text). Without 'element', pastes into the focused control.",
-            schema: || obj(&[("text", str_p("Text to paste.")), ("element", element_p())], &["text"]),
+            description: "Put text into a window by pasting it (best for long text; replaces the clipboard). With 'element', pastes into that control instead.",
+            schema: || for_agents(obj(&[("text", str_p("Text to paste.")), ("window", window_p()), ("element", element_p())], &["text"]), &["window"]),
             handler: |a, c| {
-                if let Some(e) = s(a, "element") { uia::act(e, uia::Act::Focus, c.policy)?; }
+                if let Some(e) = s(a, "element") { uia::act(e, uia::Act::Focus, c.policy)?; } else { typing_window(a, c)?; }
                 uia::type_into_focused(text(a, "text")?, true, c.policy)
             } },
         Tool { name: "replace_text", risk: Act, description: "Replace all text in a field. Verified by reading it back.",
@@ -351,7 +369,7 @@ pub fn tools() -> &'static [Tool] {
             schema: || obj(&[("shortcut", str_p("Keys joined by '+'.")), ("window", window_p())], &["shortcut"]),
             handler: |a, c| { let focused = focus_if(a, c)?; input::shortcut(need(a, "shortcut")?)?; Ok(json!({"verified": null, "window_focused": focused, "note": "Keys were delivered; check the effect with observe_window."})) } },
         Tool { name: "send_keystrokes", risk: Act,
-            description: "Press a sequence of keys or chords separated by spaces, e.g. \"Ctrl+K Ctrl+C\" or \"Down Down Enter\". With 'window', focuses it first.",
+            description: "Press a sequence of keys or chords separated by spaces, e.g. \"Ctrl+K Ctrl+C\" or \"Down Down Enter\". Key names only; to write text use type_text. With 'window', focuses it first.",
             schema: || obj(&[("keys", str_p("Keys or chords separated by spaces.")), ("window", window_p())], &["keys"]),
             handler: |a, c| { let focused = focus_if(a, c)?; input::shortcut(text(a, "keys")?)?; Ok(json!({"verified": null, "window_focused": focused, "note": "Keys were delivered; check the effect with observe_window."})) } },
         // ---------------- mouse

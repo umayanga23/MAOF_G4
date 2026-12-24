@@ -35,25 +35,30 @@ fn agent_ids(team: &[Agent]) -> Vec<Value> {
 
 /// JSON Schema for a plan. Agent IDs are limited to the current team, so a
 /// model cannot invent an agent; lengths are bounded so a plan always fits.
-pub fn plan_schema(team: &[Agent]) -> String {
+/// `spare` are installed tools ("mcp:<id>") that no member has yet: a step may
+/// be planned with one, and the user is then asked to give it to the member.
+pub fn plan_schema(team: &[Agent], spare: &[&str]) -> String {
+    let mut tools = vec!["none", "pc"];
+    tools.extend(servers(team).iter().chain(spare).map(|t| &t[SERVER_PREFIX.len()..]));
     serde_json::json!({
         "type": "object",
         "properties": {
             "summary": {"type": "string", "maxLength": 400},
+            "online_services": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 40}},
             "tasks": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "maxLength": 40},
                     "name": {"type": "string", "maxLength": 120},
                     "agent_id": {"type": "string", "enum": agent_ids(team)},
-                    "uses_pc": {"type": "boolean"},
+                    "tool": {"type": "string", "enum": tools},
                     "instructions": {"type": "string", "maxLength": 700},
                     "depends_on": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 40}}
                 },
-                "required": ["id", "name", "agent_id", "uses_pc", "instructions", "depends_on"]
+                "required": ["id", "name", "agent_id", "tool", "instructions", "depends_on"]
             }}
         },
-        "required": ["summary", "tasks"]
+        "required": ["online_services", "summary", "tasks"]
     })
     .to_string()
 }
@@ -90,33 +95,65 @@ pub fn review_schema(team: &[Agent]) -> String {
 const PLAN_CONTRACT: &str = r#"You are the planner (supervisor) of a team of AI agents.
 Break the user's goal into a small workflow of tasks and assign each task to the best team member.
 Rules:
-- Use only agent IDs from the team list. You may assign tasks to yourself.
-- If the team has only one agent, still write the plan, with all tasks assigned to it.
-- 1 to 8 tasks. Each task must be concrete and doable by its agent in one reply.
-- Keep it short: summary under 300 characters, instructions under 500 characters each.
+- Use only agent IDs from the team list. Everyone in the team list is available now, whatever their name.
+- Consider every team member before you assign work. When the goal has distinct parts (for example finding facts, writing, acting in an app) and different members' roles fit them, give each part to the member whose role fits it, and use "depends_on" to pass results on.
+- When the goal is one small action or a quick answer, use a single task. Never add tasks only to involve more agents: every extra task takes time.
+- You may assign a task to yourself when you fit it better than the others.
+- 1 to 8 tasks. Each task must be concrete and doable by its agent.
+- Keep it short: summary under 300 characters, instructions under 500 characters each. In the summary, say why these members were chosen.
 - "depends_on" lists task IDs whose results this task needs. Independent tasks run in parallel.
-- "uses_pc": true when the task must act on this computer (open an app, type into it, click, read the screen); false when it only produces text.
-- Tasks with "uses_pc": true can only be done by agents that "can use tools". Other agents only write text. Do not split typing into an app from writing the text it needs: a tool agent can write and type in one task.
+- "tool": "none" when the task only produces text; "pc" when it must act on this computer (open an app, type into it, click, read the screen); otherwise the ID of the listed tool it works with.
+- A "pc" task takes many careful steps: give it to a member that "can operate this PC", preferring the most capable model. A task with another tool must go to a member that has that tool. Members without tools only write text.
+- If one task writes text and another types it into an app, the typing task depends on the writing task and must use its result exactly.
+- A model does not know recent things. When a task needs facts that may have changed (news, prices, versions, who holds a position, events), use the listed tool that searches the web. When it is about the user's own files or documents, use the listed tool that searches them. Plan with such a tool even if no member has it yet.
+- "online_services": every online account, website or messaging service the goal uses, one or two words each, by its name if the goal gives it (for example a mail, chat, calendar or shop service). List it even if a member could reach it with "pc". Programs on this PC, such as a text editor, and public information to look up, such as news, are not online services. Use [] when the goal uses none.
 - Reply with JSON only, no other text, in exactly this shape:
-{"summary":"one or two sentences describing the approach","tasks":[{"id":"t1","name":"short task name","agent_id":"<team agent id>","uses_pc":false,"instructions":"what exactly to do and what to return","depends_on":[]}]}"#;
+{"summary":"the approach and why these members","online_services":[],"tasks":[{"id":"t1","name":"short task name","agent_id":"<team agent id>","tool":"none","instructions":"what exactly to do and what to return","depends_on":[]}]}"#;
 
-fn team_list(team: &[Agent], supervisor_id: &str) -> String {
+/// Prefix of an agent's entry (and a tool's group) for a third-party tool server.
+pub const SERVER_PREFIX: &str = "mcp:";
+
+/// May this agent use the PC's own (desktop) tools?
+pub fn has_pc_tools(a: &Agent) -> bool {
+    a.tools.iter().any(|t| !t.starts_with(SERVER_PREFIX))
+}
+
+/// Third-party tool servers the team has, as "mcp:<id>".
+fn servers(team: &[Agent]) -> Vec<&str> {
+    let mut out: Vec<&str> = team.iter().flat_map(|a| &a.tools).map(String::as_str).filter(|t| t.starts_with(SERVER_PREFIX)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// What an agent can do with tools, for the planner.
+fn tools_line(a: &Agent, notes: &std::collections::BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    if has_pc_tools(a) {
+        out += " | can operate this PC (tool \"pc\": opens apps, reads screens, types, clicks";
+        out += if a.vision { "; can see screenshots)" } else { ")" };
+    }
+    for t in a.tools.iter().filter(|t| t.starts_with(SERVER_PREFIX)) {
+        let id = &t[SERVER_PREFIX.len()..];
+        out += &format!(" | has tool \"{id}\" ({})", notes.get(t).map_or("third-party tool", String::as_str));
+    }
+    out
+}
+
+fn team_list(team: &[Agent], supervisor_id: &str, notes: &std::collections::BTreeMap<String, String>) -> String {
     team.iter()
         .map(|a| {
             format!(
-                "- id: {} | name: {} | role: {}{}{}",
+                "- id: {} | name: {} | role: {} | model: {}{}{}",
                 a.id,
                 a.name,
                 a.role,
+                notes.get(&a.id).map(String::as_str).unwrap_or(if a.model.trim().is_empty() { "not set" } else { a.model.trim() }),
                 if a.capabilities.is_empty() {
                     String::new()
                 } else {
                     format!(" | skills: {}", a.capabilities.join(", "))
-                } + &if a.tools.is_empty() {
-                    String::new()
-                } else {
-                    format!(" | can use tools: {} (operates this PC: opens apps, reads screens, types, clicks){}", a.tools.join(", "), if a.vision { "; can see screenshots" } else { "" })
-                },
+                } + &tools_line(a, notes),
                 if a.id == supervisor_id { " | (you)" } else { "" }
             )
         })
@@ -125,26 +162,41 @@ fn team_list(team: &[Agent], supervisor_id: &str) -> String {
 }
 
 /// The model call that drafts a plan. It is not part of any run.
-pub fn planning_job(supervisor: &Agent, team: &[Agent], prompt: &str, settings: &Settings) -> Job {
+pub fn planning_job(
+    supervisor: &Agent,
+    team: &[Agent],
+    notes: &std::collections::BTreeMap<String, String>,
+    prompt: &str,
+    settings: &Settings,
+) -> Job {
     let mut agent = supervisor.clone();
     agent.instructions = format!("{}\n\n{}", PLAN_CONTRACT, supervisor.instructions);
     let mut settings = settings.clone();
     settings.output_tokens = settings.output_tokens.max(SUPERVISOR_OUTPUT_TOKENS);
+    let assigned = servers(team);
+    let unused: Vec<&str> = notes.keys().map(String::as_str).filter(|k| k.starts_with(SERVER_PREFIX) && !assigned.contains(k)).collect();
+    let spare = if unused.is_empty() {
+        String::new()
+    } else {
+        let lines: Vec<String> = unused.iter().map(|k| format!("- tool \"{}\" ({})", &k[SERVER_PREFIX.len()..], notes[*k])).collect();
+        format!("\n\nInstalled tools that no member has yet (you may use one; the user will be asked to give it to the member you choose):\n{}", lines.join("\n"))
+    };
     Job {
         kind: JobKind::Model,
-        run_id: "planning".into(),
+        // Planning happens before any run exists.
+        run_id: String::new(),
         task_id: SUPERVISOR_TASK.into(),
         attempt_id: Uuid::new_v4().to_string(),
         agent,
         prompt: format!(
-            "User goal:\n{prompt}\n\nTeam:\n{}\n\nWrite the plan as JSON now.",
-            team_list(team, &supervisor.id)
+            "User goal:\n{prompt}\n\nTeam:\n{}{spare}\n\nWrite the plan as JSON now.",
+            team_list(team, &supervisor.id, notes)
         ),
         context: String::new(),
         step: 1,
         settings,
         fail_demo: false,
-        response_schema: Some(plan_schema(team)),
+        response_schema: Some(plan_schema(team, &unused)),
         images: vec![],
     }
 }
@@ -211,7 +263,8 @@ fn member<'a>(team: &'a [Agent], key: &str) -> Option<&'a Agent> {
 }
 
 /// Parses and repairs the supervisor's plan reply.
-pub fn parse_plan(reply: &str, supervisor: &Agent, team: &[Agent]) -> Result<Plan, String> {
+/// `spare` are the installed tools ("mcp:<id>") that no member has yet.
+pub fn parse_plan(reply: &str, supervisor: &Agent, team: &[Agent], spare: &[String]) -> Result<Plan, String> {
     let v = json_object(reply).ok_or_else(|| {
         format!(
             "The planner's reply was not a JSON plan. Reply started with: {}",
@@ -233,14 +286,30 @@ pub fn parse_plan(reply: &str, supervisor: &Agent, team: &[Agent]) -> Result<Pla
         renamed.push((original, id.clone()));
         let requested = t["agent_id"].as_str().or(t["agent"].as_str()).unwrap_or("");
         // Unknown agent: give it to the supervisor rather than reject the whole plan.
-        let agent = member(team, requested).unwrap_or(supervisor);
+        let mut agent = member(team, requested).unwrap_or(supervisor);
+        // "none", "pc" or a tool server's ID; older replies say "uses_pc".
+        let wanted = t["tool"].as_str().unwrap_or("").trim();
+        let tool = servers(team)
+            .into_iter()
+            .chain(spare.iter().map(String::as_str))
+            .find(|s| *s == wanted || s[SERVER_PREFIX.len()..].eq_ignore_ascii_case(wanted))
+            .map(str::to_owned);
+        if let Some(tool) = &tool {
+            // Only a member that has the tool can do this step (if nobody has
+            // it, the user is asked to give it to the chosen one).
+            if !agent.tools.contains(tool) {
+                let holders = || team.iter().filter(|a| a.tools.contains(tool));
+                agent = holders().find(|a| a.id != supervisor.id).or_else(|| holders().next()).unwrap_or(agent);
+            }
+        }
         let name = text(t, "name", 200);
         tasks.push(PlannedTask {
             id,
             name: if name.is_empty() { format!("Task {}", n + 1) } else { name },
             agent_id: agent.id.clone(),
             instructions: text(t, "instructions", 4000),
-            uses_pc: t["uses_pc"].as_bool().unwrap_or(false),
+            uses_pc: tool.is_some() || wanted.eq_ignore_ascii_case("pc") || t["uses_pc"].as_bool().unwrap_or(false),
+            tool,
             retry_limit: None,
             dependencies: {
                 let mut d = ids(&t["depends_on"]);
@@ -272,11 +341,31 @@ pub fn parse_plan(reply: &str, supervisor: &Agent, team: &[Agent]) -> Result<Pla
     let plan = Plan {
         supervisor_id: supervisor.id.clone(),
         summary: text(&v, "summary", 1000),
+        missing_tools: missing_tools(&v["online_services"], team, spare),
         tasks,
         rule_based: false,
     };
     validate_plan(&plan, team)?;
     Ok(plan)
+}
+
+/// Services the goal uses that no member has a tool for. The planner only names
+/// the services (small models judge "what is missing" badly); the comparison is
+/// made here. Short plain words only: they are the user's search terms later.
+fn missing_tools(v: &Value, team: &[Agent], spare: &[String]) -> Vec<String> {
+    let mut have = servers(team);
+    have.extend(spare.iter().map(String::as_str));
+    let mut out: Vec<String> = Vec::new();
+    for raw in ids(v) {
+        let term: String = raw.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { ' ' }).take(40).collect();
+        let term = term.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let known = term.split(' ').any(|w| w.len() > 2 && w != "tool" && have.iter().any(|h| h.contains(w)));
+        if term.len() > 1 && !["none", "pc", "null", "n-a"].contains(&term.as_str()) && !known && !out.contains(&term) {
+            out.push(term);
+        }
+    }
+    out.truncate(3);
+    out
 }
 
 /// A fixed-rule plan (Demo mode): one task per team member, run in parallel;
@@ -312,6 +401,7 @@ pub fn rule_plan(supervisor: &Agent, team: &[Agent], prompt: &str) -> Plan {
         supervisor_id: supervisor.id.clone(),
         summary: "Demo plan made by fixed rules (no model was called): each team member contributes in parallel and the supervisor reviews every result.".into(),
         tasks,
+        missing_tools: vec![],
         rule_based: true,
     }
 }
@@ -357,6 +447,8 @@ fn definition(t: &PlannedTask) -> TaskDefinition {
         document_id: None,
         instructions: t.instructions.clone(),
         retry_limit: t.retry_limit,
+        text_only: !t.uses_pc,
+        tool_group: t.tool.clone().or_else(|| t.uses_pc.then(|| "desktop".to_owned())),
     }
 }
 
@@ -364,7 +456,15 @@ fn definition(t: &PlannedTask) -> TaskDefinition {
 pub fn missing_pc_access<'a>(plan: &'a Plan, agents: &[Agent]) -> Vec<&'a PlannedTask> {
     plan.tasks
         .iter()
-        .filter(|t| t.uses_pc && agents.iter().find(|a| a.id == t.agent_id).is_none_or(|a| a.tools.is_empty()))
+        .filter(|t| t.uses_pc && t.tool.is_none() && agents.iter().find(|a| a.id == t.agent_id).is_none_or(|a| !has_pc_tools(a)))
+        .collect()
+}
+
+/// Steps that need a third-party tool their agent has not been given.
+pub fn missing_server_access<'a>(plan: &'a Plan, agents: &[Agent]) -> Vec<&'a PlannedTask> {
+    plan.tasks
+        .iter()
+        .filter(|t| t.tool.as_ref().is_some_and(|tool| agents.iter().find(|a| a.id == t.agent_id).is_none_or(|a| !a.tools.contains(tool))))
         .collect()
 }
 
@@ -405,6 +505,13 @@ pub fn launch_plan(w: &mut Workspace, plan: &Plan, prompt: &str, now: u64) -> Re
             ));
         }
     }
+    if w.settings.mode != Mode::Demo {
+        if let Some(t) = missing_server_access(plan, &w.agents).first() {
+            let agent = w.agents.iter().find(|a| a.id == t.agent_id).map_or("its agent", |a| a.name.as_str());
+            let tool = t.tool.as_deref().unwrap_or("").trim_start_matches(SERVER_PREFIX);
+            return Err(format!("Step '{}' needs the tool \"{tool}\", but {agent} has not been given it. Give {agent} the tool on the Tools page, or choose an agent that has it.", t.name));
+        }
+    }
     let supervisor = w.agents.iter().find(|a| a.id == plan.supervisor_id).cloned().unwrap();
     let mut wf = plan_workflow(plan);
     wf.name = format!("Planned by {}", supervisor.name);
@@ -432,6 +539,8 @@ pub fn launch_plan(w: &mut Workspace, plan: &Plan, prompt: &str, now: u64) -> Re
         notice: None,
         stuck: 0,
         previous_outputs: Default::default(),
+        model_notes: Default::default(),
+        model_sizes: Default::default(),
     });
     event(
         run,
@@ -592,7 +701,7 @@ fn review_prompt(run: &Run, reports: &[usize]) -> String {
         "User goal:\n{}\n\nYour plan: {}\n\nTeam:\n{}\n\nTask board:\n{board}\n\nNew status reports:\n{reports}\n\nEach task's restart limit is on the board. Task limit: {MAX_RUN_TASKS}. Decide now (JSON only).",
         run.prompt,
         s.summary,
-        team_list(&s.team, &s.supervisor.id),
+        team_list(&s.team, &s.supervisor.id, &s.model_notes),
     )
 }
 
@@ -903,6 +1012,44 @@ fn restart(run: &mut Run, task_id: &str, agent: Option<Agent>, instructions: Str
             t.agent.name
         ));
     }
+    // A step that needs tools would only produce text with an agent that lacks them.
+    if let Some(new) = agent.as_ref().filter(|a| a.id != t.agent.id) {
+        if run.settings.mode != Mode::Demo
+            && !super::agent_tools::for_task(run, &t.definition, &t.agent).is_empty()
+            && super::agent_tools::for_task(run, &t.definition, new).is_empty()
+        {
+            return Err(format!("{} does not have the tools this step needs; choose an agent that has them, retry {}, or ask the user", new.name, t.agent.name));
+        }
+    }
+    // A PC step that failed is not handed to a clearly weaker model.
+    if let Some(new) = agent.as_ref().filter(|a| a.id != t.agent.id && t.status == TaskStatus::Failed && !t.definition.text_only && !a.tools.is_empty()) {
+        if let (Some(&old_size), Some(&new_size)) = (s.model_sizes.get(&t.agent.id), s.model_sizes.get(&new.id)) {
+            if (new_size as f64) < old_size as f64 * 0.9 {
+                return Err(format!(
+                    "{} uses a weaker model (about {:.1}B parameters) than {} (about {:.1}B), which already failed this PC step; retry with clearer instructions, choose an agent with a stronger model, or ask the user",
+                    new.name, new_size as f64 / 1000.0, t.agent.name, old_size as f64 / 1000.0
+                ));
+            }
+        }
+    }
+    // Refuse work that cannot even start: the supervisor must choose another
+    // way, and if it keeps failing the user is asked (budgets are theirs to change).
+    let who = agent.as_ref().unwrap_or(&t.agent);
+    let call = run.settings.step_tokens;
+    let run_left = run.settings.token_budget.saturating_sub(run.tokens() + run.uncertain() + run.reserved());
+    if run_left < call {
+        return Err(format!(
+            "the run's shared token budget is used up ({run_left} tokens left, one step needs at least {call}); only the user can raise “Shared tokens per run” in Settings"
+        ));
+    }
+    let agent_left = who.token_budget.saturating_sub(super::agent_spend(run, &who.id));
+
+    if agent_left < call {
+        return Err(format!(
+            "{} has used up its token budget ({agent_left} tokens left, one step needs at least {call}); choose an agent with budget left, or ask the user to raise it",
+            who.name
+        ));
+    }
     let output = result_of(t).to_owned();
     let s = run.supervision.as_mut().unwrap();
     s.rounds.insert(task_id.to_owned(), rounds + 1);
@@ -912,6 +1059,10 @@ fn restart(run: &mut Run, task_id: &str, agent: Option<Agent>, instructions: Str
     let clock = run.clock;
     let t = &mut run.tasks[i];
     if let Some(agent) = agent {
+        if agent.id != t.agent.id {
+            // What the previous agent spent stays on the run, not on the new agent.
+            t.earlier_agents_tokens = t.tokens + t.uncertain_tokens;
+        }
         t.definition.agent_id = agent.id.clone();
         t.agent = agent;
     }
@@ -949,6 +1100,11 @@ fn reset(t: &mut TaskRun, clock: u64) {
     t.approval = None;
     t.wait = None;
     t.wait_reason.clear();
+    if let Some(lp) = t.tool_loop.as_mut() {
+        lp.earlier_calls = lp.calls.len();
+        lp.invalid_replies = 0;
+        lp.pending = None;
+    }
 }
 
 fn add_task(run: &mut Run, t: &Value) -> Result<String, String> {
@@ -977,6 +1133,8 @@ fn add_task(run: &mut Run, t: &Value) -> Result<String, String> {
         agent_id: agent.id.clone(),
         instructions: text(t, "instructions", 4000),
         dependencies: deps,
+        // Unsaid: a tool agent may use its tools.
+        uses_pc: t["uses_pc"].as_bool().unwrap_or(!agent.tools.is_empty()),
         ..Default::default()
     };
     let clock = run.clock;
@@ -1002,6 +1160,7 @@ fn add_task(run: &mut Run, t: &Value) -> Result<String, String> {
         document: None,
         remote: None,
         tool_loop: None,
+        earlier_agents_tokens: 0,
     });
     Ok(id)
 }
@@ -1015,8 +1174,10 @@ fn conclude(run: &mut Run, outcome: SupervisionOutcome, answer: String, now: u64
             t.wait_reason = "Not needed: the supervisor ended the run.".into();
         }
     }
+    let sources = agent_tools::sources(run.tasks.iter());
     let s = run.supervision.as_mut().unwrap();
     s.outcome = Some(outcome);
+    let answer = if outcome == SupervisionOutcome::Finished { agent_tools::with_sources(&answer, &sources) } else { answer };
     s.final_answer = answer.clone();
     // Results already finished are now settled; nothing more to review.
     let keys: Vec<String> = run.tasks.iter().map(|t| key(run, t)).collect();
