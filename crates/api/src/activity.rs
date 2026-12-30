@@ -530,7 +530,9 @@ impl Retitle for Entry {
 /// A short, plain explanation of a model error, with what to do about it.
 pub fn explain(error: &str) -> String {
     let e = error.to_lowercase();
-    if e.contains("ollama") && (e.contains("connection") || e.contains("error sending request")) {
+    if e.contains("external agent") || e.contains("remote") || e.contains("a2a") {
+        clip(error, 500)
+    } else if e.contains("ollama") && (e.contains("connection") || e.contains("error sending request")) {
         "Could not reach Ollama on this PC. Start Ollama, or give this agent another model.".into()
     } else if e.contains("api key") || e.contains("401") || e.contains("unauthorized") {
         "The model provider refused the API key. Check it in Settings → Model providers.".into()

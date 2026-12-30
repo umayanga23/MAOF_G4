@@ -8,8 +8,22 @@ pub async fn unavailable(agents: &[Agent], settings: &Settings) -> Vec<(String, 
     let mut out = Vec::new();
     let mut ollama: Option<bool> = None;
     for a in agents {
-        if a.external.is_some() || a.provider_id.is_some() {
-            continue; // remote services are checked when called
+        if let Some(e) = &a.external {
+            if let Some(why) = llm::external::missing_credentials(e) {
+                out.push((a.id.clone(), why));
+            } else if !reachable(&e.endpoint).await {
+                out.push((a.id.clone(), format!("its service does not answer at {}", e.endpoint)));
+            }
+            continue;
+        }
+        if let Some(id) = &a.provider_id {
+            // A cloud agent cannot work without its key; the provider itself is
+            // checked when called.
+            if matches!(llm::secrets::store().get(id), Ok(None)) {
+                let name = settings.providers.iter().find(|p| &p.id == id).map_or(id.as_str(), |p| p.name.as_str());
+                out.push((a.id.clone(), format!("no API key is saved for {name}")));
+            }
+            continue;
         }
         if let Some(id) = &a.local_model_id {
             if let Some(lib) = models::library::try_get() {
@@ -45,7 +59,7 @@ async fn reachable(endpoint: &str) -> bool {
         format!("{host}:{default}")
     };
     matches!(
-        tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect(addr)).await,
+        tokio::time::timeout(Duration::from_millis(3000), tokio::net::TcpStream::connect(addr)).await,
         Ok(Ok(_))
     )
 }

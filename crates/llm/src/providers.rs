@@ -8,6 +8,17 @@ use std::time::Duration;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Longest wait for one cloud reply (long answers with hidden thinking are slow).
+pub const CHAT_TIMEOUT: Duration = Duration::from_secs(240);
+/// Longest time for a whole step, with repeated requests.
+pub const CALL_LIMIT: Duration = Duration::from_secs(540);
+/// Requests per step when the provider is busy.
+const MAX_TRIES: u32 = 4;
+/// Longest pause a provider may ask for before the step fails instead.
+const MAX_PAUSE: Duration = Duration::from_secs(60);
+/// Reply limit for the second try when hidden thinking used up the first.
+const ROOMY_REPLY: u32 = 8192;
+
 pub struct ChatRequest<'a> {
     pub model: &'a str,
     pub system: &'a str,
@@ -24,6 +35,38 @@ pub struct ChatReply {
     pub text: String,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// The reply stopped at its length limit, so it may be incomplete.
+    pub cut_off: bool,
+}
+/// A cloud call that did not give a usable reply.
+#[derive(Debug, Clone, Default)]
+pub struct ChatError {
+    pub message: String,
+    /// Tokens the provider is known to have charged (0 when it did not run the
+    /// request); `None` when that cannot be known.
+    pub tokens: Option<u64>,
+    status: u16,
+    /// Worth asking again: the provider did not run the request.
+    busy: bool,
+    retry_after: Option<Duration>,
+    /// All of the reply's length went to hidden thinking.
+    out_of_room: bool,
+}
+impl std::ops::Deref for ChatError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+impl From<String> for ChatError {
+    fn from(message: String) -> Self {
+        Self { message, ..Self::default() }
+    }
+}
+impl From<&str> for ChatError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
 }
 impl ChatReply {
     pub fn total_tokens(&self) -> Option<u64> {
@@ -36,7 +79,8 @@ impl ChatReply {
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(CHAT_TIMEOUT)
         .build()
         .map_err(|e| e.to_string())
 }
@@ -57,19 +101,82 @@ fn authorize(
     }
 }
 
-/// Sends one bounded, non-streaming chat turn.
-pub async fn chat(p: &ModelProvider, key: &str, r: &ChatRequest<'_>) -> Result<ChatReply, String> {
-    match chat_once(p, key, r, true).await {
-        // Not every OpenAI-compatible server accepts `response_format`; when it is
-        // refused as a bad request, ask again without it (the prompt still asks for JSON).
-        Err(e) if r.schema.is_some() && p.kind == ProviderKind::OpenAiCompatible && (e.contains("HTTP 400") || e.contains("HTTP 422")) => {
-            chat_once(p, key, r, false).await
-        }
-        other => other,
+/// What a model accepts. Models differ, and new ones drop or rename settings, so
+/// this is learned from the provider's own refusals instead of model names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    structured: bool,
+    temperature: bool,
+    /// The reply limit is called `max_completion_tokens`.
+    renamed_limit: bool,
+}
+impl Shape {
+    /// The next thing to try after a "bad request" answer, if there is one.
+    fn after(self, error: &str) -> Option<Self> {
+        let e = error.to_lowercase();
+        let next = if e.contains("max_completion_tokens") && !self.renamed_limit {
+            Self { renamed_limit: true, ..self }
+        } else if e.contains("temperature") {
+            Self { temperature: false, ..self }
+        } else {
+            Self { structured: false, ..self }
+        };
+        (next != self).then_some(next)
     }
 }
-async fn chat_once(p: &ModelProvider, key: &str, r: &ChatRequest<'_>, structured: bool) -> Result<ChatReply, String> {
-    let schema = r.schema.as_ref().filter(|_| structured);
+
+/// Sends one non-streaming chat turn. Asks again only when the provider refused
+/// the request without running it, or when hidden thinking left no room for a reply.
+pub async fn chat(p: &ModelProvider, key: &str, r: &ChatRequest<'_>) -> Result<ChatReply, ChatError> {
+    match tokio::time::timeout(CALL_LIMIT, chat_patiently(p, key, r)).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("{} took too long to answer (timed out).", p.name).into()),
+    }
+}
+async fn chat_patiently(p: &ModelProvider, key: &str, r: &ChatRequest<'_>) -> Result<ChatReply, ChatError> {
+    let mut shape = Shape {
+        structured: r.schema.is_some() && p.kind != ProviderKind::Anthropic,
+        // Current Claude models refuse sampling settings; none needs them.
+        temperature: p.kind != ProviderKind::Anthropic,
+        renamed_limit: false,
+    };
+    let (mut tries, mut max_tokens, mut spent) = (1, r.max_tokens, 0);
+    loop {
+        let error = match chat_once(p, key, r, shape, max_tokens).await {
+            // Structured replies are useless when they end in the middle.
+            Ok(reply) if reply.cut_off && r.schema.is_some() && max_tokens < ROOMY_REPLY => ChatError {
+                tokens: reply.total_tokens(),
+                out_of_room: true,
+                ..Default::default()
+            },
+            Ok(mut reply) => {
+                reply.input_tokens = reply.input_tokens.map(|n| n + spent);
+                return Ok(reply);
+            }
+            Err(error) => error,
+        };
+        if error.out_of_room && max_tokens < ROOMY_REPLY {
+            let Some(used) = error.tokens else { return Err(error) };
+            spent += used;
+            max_tokens = ROOMY_REPLY;
+            continue;
+        }
+        if matches!(error.status, 400 | 422) {
+            if let Some(next) = shape.after(&error.message) {
+                shape = next;
+                continue;
+            }
+        }
+        let pause = error.retry_after.unwrap_or(Duration::from_secs(1 << tries));
+        if !error.busy || tries >= MAX_TRIES || pause > MAX_PAUSE {
+            return Err(ChatError { tokens: error.tokens.map(|n| n + spent), ..error });
+        }
+        tries += 1;
+        tokio::time::sleep(pause).await;
+    }
+}
+async fn chat_once(p: &ModelProvider, key: &str, r: &ChatRequest<'_>, shape: Shape, max_tokens: u32) -> Result<ChatReply, ChatError> {
+    let schema = r.schema.as_ref().filter(|_| shape.structured);
     // Plain text stays a string; with images each API takes a list of parts.
     let (url, mut body) = match p.kind {
         ProviderKind::OpenAiCompatible => {
@@ -82,7 +189,7 @@ async fn chat_once(p: &ModelProvider, key: &str, r: &ChatRequest<'_>, structured
             };
             (
                 format!("{}/chat/completions", base(p)),
-                json!({"model": r.model, "max_tokens": r.max_tokens, "temperature": 0, "stream": false,
+                json!({"model": r.model, if shape.renamed_limit { "max_completion_tokens" } else { "max_tokens" }: max_tokens, "stream": false,
                        "messages": [{"role": "system", "content": r.system}, {"role": "user", "content": user}]}),
             )
         }
@@ -96,7 +203,7 @@ async fn chat_once(p: &ModelProvider, key: &str, r: &ChatRequest<'_>, structured
             };
             (
                 format!("{}/v1/messages", base(p)),
-                json!({"model": r.model, "max_tokens": r.max_tokens, "temperature": 0, "system": r.system,
+                json!({"model": r.model, "max_tokens": max_tokens, "system": r.system,
                        "messages": [{"role": "user", "content": user}]}),
             )
         }
@@ -107,10 +214,17 @@ async fn chat_once(p: &ModelProvider, key: &str, r: &ChatRequest<'_>, structured
                 format!("{}/v1beta/models/{}:generateContent", base(p), r.model),
                 json!({"systemInstruction": {"parts": [{"text": r.system}]},
                        "contents": [{"role": "user", "parts": parts}],
-                       "generationConfig": {"maxOutputTokens": r.max_tokens, "temperature": 0}}),
+                       "generationConfig": {"maxOutputTokens": max_tokens}}),
             )
         }
     };
+    if shape.temperature {
+        match p.kind {
+            ProviderKind::OpenAiCompatible => body["temperature"] = json!(0),
+            ProviderKind::Gemini => body["generationConfig"]["temperature"] = json!(0),
+            ProviderKind::Anthropic => {}
+        }
+    }
     if let Some(schema) = schema {
         match p.kind {
             ProviderKind::OpenAiCompatible => {
@@ -131,7 +245,7 @@ pub async fn list_models(p: &ModelProvider, key: &str) -> Result<Vec<String>, St
         ProviderKind::Anthropic => format!("{}/v1/models", base(p)),
         ProviderKind::Gemini => format!("{}/v1beta/models", base(p)),
     };
-    let value = send(p, key, authorize(p, key, client()?.get(url))).await?;
+    let value = send(p, key, authorize(p, key, client()?.get(url))).await.map_err(|e| e.message)?;
     let items = value["data"]
         .as_array()
         .or_else(|| value["models"].as_array())
@@ -150,12 +264,24 @@ async fn send(
     p: &ModelProvider,
     key: &str,
     request: reqwest::RequestBuilder,
-) -> Result<Value, String> {
-    let mut response = request
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach {}: {}", p.name, scrub(&e.to_string(), key)))?;
+) -> Result<Value, ChatError> {
+    let mut response = request.send().await.map_err(|e| ChatError {
+        message: if e.is_timeout() && !e.is_connect() {
+            format!("{} did not answer in time (timed out).", p.name)
+        } else {
+            format!("Could not reach {}: {}", p.name, scrub(&e.to_string(), key))
+        },
+        // No connection: nothing was sent.
+        tokens: e.is_connect().then_some(0),
+        busy: e.is_connect(),
+        ..Default::default()
+    })?;
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+        .map(Duration::from_secs);
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -163,7 +289,7 @@ async fn send(
         .map_err(|e| scrub(&e.to_string(), key))?
     {
         if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(format!("{} response exceeded the 512 KiB limit.", p.name));
+            return Err(format!("{} response exceeded the 512 KiB limit.", p.name).into());
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -179,9 +305,11 @@ async fn send(
             404 => "Address or model not found. Check the base URL and the model name.",
             429 => "Rate limit or quota reached at the provider. Wait, or check your plan.",
             300..=399 => "The provider redirected the request; redirects are not followed.",
+            500..=599 => "The provider is busy or has a problem. Try again later.",
             _ => "The provider returned an error.",
         };
-        return Err(format!(
+        let code = status.as_u16();
+        let message = format!(
             "{} HTTP {}: {hint}{}",
             p.name,
             status.as_u16(),
@@ -190,15 +318,25 @@ async fn send(
             } else {
                 format!(" ({detail})")
             }
-        ));
+        );
+        return Err(ChatError {
+            message,
+            // Refused requests are not run. After other server errors and
+            // timeouts, that is not certain.
+            tokens: (code < 500 && code != 408 || matches!(code, 503 | 529)).then_some(0),
+            status: code,
+            busy: matches!(code, 429 | 503 | 529),
+            retry_after,
+            out_of_room: false,
+        });
     }
     if value.is_null() {
-        return Err(format!("{} returned a response that is not JSON.", p.name));
+        return Err(format!("{} returned a response that is not JSON.", p.name).into());
     }
     Ok(value)
 }
 
-fn parse_chat(kind: ProviderKind, v: &Value) -> Result<ChatReply, String> {
+fn parse_chat(kind: ProviderKind, v: &Value) -> Result<ChatReply, ChatError> {
     let (text, input, output) = match kind {
         ProviderKind::OpenAiCompatible => (
             v["choices"][0]["message"]["content"]
@@ -230,16 +368,42 @@ fn parse_chat(kind: ProviderKind, v: &Value) -> Result<ChatReply, String> {
                         .join("")
                 }),
             v["usageMetadata"]["promptTokenCount"].as_u64(),
-            v["usageMetadata"]["candidatesTokenCount"].as_u64(),
+            // Hidden thinking is charged like the reply.
+            v["usageMetadata"]["candidatesTokenCount"]
+                .as_u64()
+                .or(v["usageMetadata"]["thoughtsTokenCount"].as_u64().map(|_| 0))
+                .map(|n| n + v["usageMetadata"]["thoughtsTokenCount"].as_u64().unwrap_or(0)),
         ),
     };
+    let ended = match kind {
+        ProviderKind::OpenAiCompatible => &v["choices"][0]["finish_reason"],
+        ProviderKind::Anthropic => &v["stop_reason"],
+        ProviderKind::Gemini => &v["candidates"][0]["finishReason"],
+    }
+    .as_str()
+    .unwrap_or("");
+    let cut_off = matches!(ended, "length" | "max_tokens" | "MAX_TOKENS" | "model_context_window_exceeded");
+    let declined = matches!(ended, "refusal" | "content_filter" | "SAFETY" | "PROHIBITED_CONTENT");
     let text = text
         .filter(|t| !t.trim().is_empty())
-        .ok_or("The model returned no text.")?;
+        .filter(|_| !declined)
+        .ok_or_else(|| ChatError {
+            message: if declined {
+                "The model declined this request for safety reasons. Reword the task or use another model.".into()
+            } else if cut_off {
+                "The model used its whole reply limit without writing an answer. Raise the reply limit in Settings.".into()
+            } else {
+                "The model returned no text.".into()
+            },
+            tokens: input.zip(output).and_then(|(a, b)| a.checked_add(b)),
+            out_of_room: cut_off,
+            ..Default::default()
+        })?;
     Ok(ChatReply {
         text,
         input_tokens: input,
         output_tokens: output,
+        cut_off,
     })
 }
 
@@ -330,7 +494,8 @@ mod tests {
             ChatReply {
                 text: "Hi".into(),
                 input_tokens: Some(12),
-                output_tokens: Some(3)
+                output_tokens: Some(3),
+                cut_off: false,
             }
         );
         let raw = req.join().unwrap();

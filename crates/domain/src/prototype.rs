@@ -269,7 +269,7 @@ impl AgentDiscovery {
                 && s.len() <= max
                 && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
         };
-        if self.protocol_version != "0.3.0"
+        if !matches!(self.protocol_version.as_str(), "0.3.0" | "1.0")
             || !valid(&self.name, 80)
             || !valid(&self.description, 2000)
             || !valid(&self.agent_version, 80)
@@ -338,9 +338,9 @@ impl ExternalAgent {
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
-            || !(1..=120).contains(&self.timeout_seconds)
+            || !(1..=3600).contains(&self.timeout_seconds)
         {
-            return Err("Use HTTPS (or HTTP on loopback), no URL credentials/query/fragment, and a timeout of 1–120 seconds.".into());
+            return Err("Use HTTPS (or HTTP on loopback), no URL credentials/query/fragment, and a timeout of 1–3600 seconds.".into());
         }
         if let Some(name) = &self.bearer_token_env {
             if !name.starts_with("ORCHESTRATION_AGENT_")

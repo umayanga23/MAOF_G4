@@ -75,6 +75,32 @@ fn security_skills_and_required_extensions_are_bounded_without_credentials_or_in
     c["skills"][0]["security"] = json!([{"unknown":[]}]);
     assert!(parse_card(source, c).is_err());
 }
+#[test]
+fn cards_for_a2a_1_0_are_read_and_name_the_version_to_speak() {
+    let source = "https://cards.example/card";
+    let card = json!({"name":"New researcher","description":"Finds data","version":"2.0",
+        "supportedInterfaces":[
+            {"url":"grpc.agent.example:443","protocolBinding":"GRPC","protocolVersion":"1.0"},
+            {"url":"https://agent.example/old","protocolBinding":"JSONRPC","protocolVersion":"0.3"},
+            {"url":"https://agent.example/v1","protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
+        "capabilities":{"streaming":false},"defaultInputModes":["text/plain"],"defaultOutputModes":["text/plain"],
+        "securitySchemes":{"token":{"httpAuthSecurityScheme":{"scheme":"Bearer"}}},
+        "securityRequirements":[{"schemes":{"token":{"list":[]}}}],
+        "skills":[{"id":"research","name":"Research","description":"Compare data","tags":["research"]}]});
+    let found = parse_card(source, card.clone()).unwrap();
+    assert_eq!((found.endpoint.as_str(), found.protocol_version.as_str()), ("https://agent.example/v1", "1.0"));
+    assert!(found.authentication_required);
+    let mut older = card.clone();
+    older["supportedInterfaces"].as_array_mut().unwrap().pop();
+    let found = parse_card(source, older).unwrap();
+    assert_eq!((found.endpoint.as_str(), found.protocol_version.as_str()), ("https://agent.example/old", "0.3.0"));
+    let mut tenant = card.clone();
+    tenant["supportedInterfaces"] = json!([{"url":"https://agent.example/v1","protocolBinding":"JSONRPC","protocolVersion":"1.0","tenant":"t1"}]);
+    assert!(parse_card(source, tenant).is_err());
+    let mut unsafe_url = card;
+    unsafe_url["supportedInterfaces"] = json!([{"url":"http://remote.example/a2a","protocolBinding":"JSONRPC","protocolVersion":"1.0"}]);
+    assert!(parse_card(source, unsafe_url).is_err());
+}
 fn fixture(
     status: u16,
     body: String,

@@ -206,6 +206,9 @@ impl Service {
         {
             // CPU generation of long replies (plans, final answers) is slow.
             Duration::from_secs(600)
+        } else if job.agent.provider_id.is_some() {
+            // The cloud client has its own limits; this is only a safety net.
+            llm::providers::CALL_LIMIT + Duration::from_secs(30)
         } else {
             Duration::from_secs(
                 job.agent

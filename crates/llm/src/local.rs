@@ -123,18 +123,32 @@ async fn cloud(job: &Job, provider_id: &str) -> StepResult {
         schema: job.response_schema.as_deref().and_then(|s| serde_json::from_str(s).ok()),
     };
     match super::providers::chat(provider, &key, &request).await {
-        Ok(reply) => StepResult {
-            tokens: reply.total_tokens(),
-            text: reply.text,
-            error: None,
-        },
-        // The request may have reached the provider, so usage stays unknown (uncertain).
+        Ok(reply) => {
+            if reply.cut_off {
+                cut_off_notice(job);
+            }
+            StepResult {
+                tokens: reply.total_tokens(),
+                text: reply.text,
+                error: None,
+            }
+        }
+        // Usage stays unknown (uncertain) when the provider may have run the request.
         Err(e) => StepResult {
             text: String::new(),
-            tokens: None,
-            error: Some(e),
+            tokens: e.tokens,
+            error: Some(e.message),
         },
     }
+}
+/// Tells the user that a reply may end in the middle.
+fn cut_off_notice(job: &Job) {
+    use observability::activity::{Entry, Kind, Level};
+    Entry::new(Level::Warning, Kind::Thinking, format!("{}'s reply was cut off at its length limit", job.agent.name))
+        .run(&job.run_id, "")
+        .from(job.agent.name.clone())
+        .body("The text may end in the middle. Raise the reply limit in Settings, or ask for a shorter result.")
+        .record();
 }
 /// Runs on a model from the local model library, in-process (no Ollama, no network).
 #[cfg(feature = "engine")]
@@ -171,11 +185,7 @@ async fn builtin(job: &Job, model_id: &str) -> StepResult {
                 ))
                 .record();
             if !g.complete {
-                Entry::new(Level::Warning, Kind::Thinking, format!("{}'s reply was cut off at its length limit", job.agent.name))
-                    .run(&job.run_id, "")
-                    .from(job.agent.name.clone())
-                    .body("The text may end in the middle. Raise the reply limit in Settings, or ask for a shorter result.")
-                    .record();
+                cut_off_notice(job);
             }
             StepResult {
             tokens: Some(g.prompt_tokens + g.completion_tokens),

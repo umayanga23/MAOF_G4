@@ -1,9 +1,41 @@
 //! A2A lifecycle: every submission/status/cancel boundary is checkpointed.
 use super::*;
-use llm::external::{A2aClient, A2aObservation};
+use llm::external::{poll_delay, A2aClient, A2aObservation, Failure, RemoteError};
+
+/// Status checks in a row that may fail before the run waits for the user.
+const MAX_FAILED_CHECKS: u32 = 5;
+
+/// The service forgot the task (for example, it was restarted): it will never
+/// finish, so the step ends. What it used is unknown.
+fn gone(why: String) -> StepResult {
+    StepResult { text: String::new(), tokens: None, error: Some(why) }
+}
 
 impl Service {
     pub(super) async fn execute_remote(&self, job: &Job) -> Option<StepResult> {
+        let (run_name, task_name) = {
+            let s = self.0.lock().await;
+            let run = s.workspace.runs.iter().find(|r| r.id == job.run_id);
+            let task = run.and_then(|r| r.tasks.iter().find(|t| t.definition.id == job.task_id));
+            (run.map(|r| r.name.clone()).unwrap_or_default(), task.map(|t| t.definition.name.clone()).unwrap_or_default())
+        };
+        let mut shown = job.clone();
+        if !job.agent.external.as_ref().is_some_and(|e| e.send_context) {
+            shown.context = "(not sent: this service may not see earlier results)".into();
+        }
+        let call = crate::activity::ModelCall::start(&shown, &run_name, &task_name);
+        let result = self.observe_remote(job).await;
+        match &result {
+            Some(result) => call.finish(result),
+            None => call.finish(&StepResult {
+                text: String::new(),
+                tokens: None,
+                error: Some("The state of the remote work is not known yet. Nothing was sent twice; press Resume to check it again.".into()),
+            }),
+        }
+        result
+    }
+    async fn observe_remote(&self, job: &Job) -> Option<StepResult> {
         let operation = self.remote_loop(job);
         let result = tokio::time::timeout(
             Duration::from_secs(job.agent.external.as_ref().unwrap().timeout_seconds),
@@ -123,6 +155,10 @@ impl Service {
         {
             return Err("Remote response identity changed; original identity retained.".into());
         }
+        // Long work is checked many times: save only what is new.
+        if previous.task_id == observation.task_id && previous.state == observation.state && observation.result.is_none() {
+            return Ok(());
+        }
         self.remote_save(job, false, "remote_status", |r| {
             r.task_id = observation.task_id.clone();
             r.state = observation.state.clone();
@@ -143,18 +179,17 @@ impl Service {
         .await
     }
     async fn remote_loop(&self, job: &Job) -> Result<StepResult, String> {
-        let client = A2aClient::new(job.agent.external.as_ref().unwrap())?;
+        let client = A2aClient::for_job(job)?;
         let (saved, stopping) = self.remote_snapshot(job).await?;
         let mut observation = if let Some(id) = saved.task_id.as_deref() {
             // Stopping should request cancel before doing a status fetch.
             if stopping {
                 None
             } else {
-                Some(
-                    client
-                        .get(&format!("{}-resume", job.attempt_id), id)
-                        .await?,
-                )
+                match self.check(&client, job, "resume", id).await {
+                    Err(error) if error.failure == Failure::Gone => return Ok(gone(error.message)),
+                    other => Some(other?),
+                }
             }
         } else if saved.state == "queued" {
             if stopping {
@@ -196,18 +231,37 @@ impl Service {
                 }
                 return Err(error);
             }
-            Some(client.send(job, &saved.submission_id).await?)
+            match client.send(job, &saved.submission_id).await {
+                Ok(value) => Some(value),
+                // The service certainly started nothing: a normal failure that
+                // the planner (or the user) can act on, not an open question.
+                Err(error) if error.nothing_started() => {
+                    let message = error.message.clone();
+                    self.remote_save(job, false, "remote_not_started", |r| {
+                        r.state = "rejected".into();
+                        r.detail = message;
+                        if r.cancellation != RemoteCancellation::None {
+                            r.cancellation = RemoteCancellation::Confirmed;
+                        }
+                    })
+                    .await?;
+                    return Ok(StepResult { text: String::new(), tokens: Some(0), error: Some(error.message) });
+                }
+                Err(error) => return Err(error.message),
+            }
         } else {
             return Err("Submission outcome unknown and remote task ID unavailable. Review the remote service; this task will not be submitted again.".into());
         };
-        for poll in 0..120 {
+        // The agent's time limit ends this loop (see `observe_remote`).
+        for poll in 0u32.. {
             if let Some(value) = observation.take() {
                 self.remote_observed(job, &value).await?;
                 if let Some(result) = value.result {
+                    if let ("input-required" | "auth-required", Some(id)) = (value.state.as_str(), &value.task_id) {
+                        // The step ends here; do not leave the task open there.
+                        let _ = client.cancel(&format!("{}-close", job.attempt_id), id).await;
+                    }
                     return Ok(result);
-                }
-                if matches!(value.state.as_str(), "input-required" | "auth-required") {
-                    return Err("Remote agent needs input/authentication. Interactive continuation is not implemented; saved identity retained.".into());
                 }
             }
             let (saved, stopping) = self.remote_snapshot(job).await?;
@@ -232,20 +286,36 @@ impl Service {
                     Ok(value)=>observation=Some(value),
                     Err(error)=>self.remote_save(job,false,"remote_cancel_unconfirmed",|r| {
                         r.cancellation=RemoteCancellation::Unconfirmed;
-                        r.detail=format!("Cancellation not confirmed. {error} Remote work may still be running.");
+                        r.detail=format!("Cancellation not confirmed. {} Remote work may still be running.", error.message);
                     }).await?,
                 }
                 if observation.is_some() {
                     continue;
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            observation = Some(
-                client
-                    .get(&format!("{}-poll-{poll}", job.attempt_id), id)
-                    .await?,
-            );
+            tokio::time::sleep(poll_delay(poll)).await;
+            observation = match self.check(&client, job, &format!("poll-{poll}"), id).await {
+                Err(error) if error.failure == Failure::Gone => return Ok(gone(error.message)),
+                other => Some(other?),
+            };
         }
-        Err("Remote status polling limit reached; saved identity retained.".into())
+        unreachable!()
+    }
+    /// Asks for the saved task's state. Asking changes nothing there, so a short
+    /// network problem is waited out instead of stopping the run.
+    async fn check(&self, client: &A2aClient, job: &Job, label: &str, id: &str) -> Result<A2aObservation, RemoteError> {
+        let mut failed = 0;
+        loop {
+            match client.get(&format!("{}-{label}", job.attempt_id), id).await {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    failed += 1;
+                    if failed >= MAX_FAILED_CHECKS || !matches!(error.failure, Failure::NotTaken | Failure::Unclear) {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(Duration::from_secs(1 << (failed - 1))).await;
+                }
+            }
+        }
     }
 }

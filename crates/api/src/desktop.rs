@@ -740,6 +740,10 @@ mod tests;
 mod remote_tests;
 
 #[cfg(test)]
+#[path = "remote_team_tests.rs"]
+mod remote_team_tests;
+
+#[cfg(test)]
 #[path = "transport_tests.rs"]
 mod transport_tests;
 

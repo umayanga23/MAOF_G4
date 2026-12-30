@@ -129,6 +129,10 @@ fn servers(team: &[Agent]) -> Vec<&str> {
 /// What an agent can do with tools, for the planner.
 fn tools_line(a: &Agent, notes: &std::collections::BTreeMap<String, String>) -> String {
     let mut out = String::new();
+    if let Some(e) = &a.external {
+        out += " | outside service: works on its own and cannot use this PC or its tools";
+        out += if e.send_context { "" } else { "; may NOT see results of earlier tasks, so only give it tasks without depends_on" };
+    }
     if has_pc_tools(a) {
         out += " | can operate this PC (tool \"pc\": opens apps, reads screens, types, clicks";
         out += if a.vision { "; can see screenshots)" } else { ")" };
@@ -468,6 +472,16 @@ pub fn missing_server_access<'a>(plan: &'a Plan, agents: &[Agent]) -> Vec<&'a Pl
         .collect()
 }
 
+/// Does this step need earlier results that its outside agent may not be sent?
+fn withheld(agent: &Agent, dependencies: &[String]) -> Option<String> {
+    (!dependencies.is_empty() && agent.external.as_ref().is_some_and(|e| !e.send_context)).then(|| {
+        format!(
+            "{0} is an outside service that may not see earlier results. Tick “Send task context to this external service” on {0}, or choose another agent",
+            agent.name
+        )
+    })
+}
+
 /// How often the supervisor may restart this task (task, then agent, then default).
 pub fn restart_limit(t: &TaskRun) -> u32 {
     t.definition.retry_limit.or(t.agent.retry_limit).unwrap_or(MAX_ROUNDS)
@@ -506,6 +520,12 @@ pub fn launch_plan(w: &mut Workspace, plan: &Plan, prompt: &str, now: u64) -> Re
         }
     }
     if w.settings.mode != Mode::Demo {
+        for t in &plan.tasks {
+            let agent = w.agents.iter().find(|a| a.id == t.agent_id);
+            if let Some(why) = agent.and_then(|a| withheld(a, &t.dependencies)) {
+                return Err(format!("Step '{}' needs the results of an earlier step, but {why}.", t.name));
+            }
+        }
         if let Some(t) = missing_server_access(plan, &w.agents).first() {
             let agent = w.agents.iter().find(|a| a.id == t.agent_id).map_or("its agent", |a| a.name.as_str());
             let tool = t.tool.as_deref().unwrap_or("").trim_start_matches(SERVER_PREFIX);
@@ -1012,6 +1032,9 @@ fn restart(run: &mut Run, task_id: &str, agent: Option<Agent>, instructions: Str
             t.agent.name
         ));
     }
+    if let Some(why) = agent.as_ref().and_then(|a| withheld(a, &t.definition.dependencies)) {
+        return Err(why);
+    }
     // A step that needs tools would only produce text with an agent that lacks them.
     if let Some(new) = agent.as_ref().filter(|a| a.id != t.agent.id) {
         if run.settings.mode != Mode::Demo
@@ -1125,6 +1148,9 @@ fn add_task(run: &mut Run, t: &Value) -> Result<String, String> {
     deps.extend(ids(&t["dependencies"]));
     if let Some(d) = deps.iter().find(|d| !run.tasks.iter().any(|x| &x.definition.id == *d)) {
         return Err(format!("the new task depends on unknown task '{d}'"));
+    }
+    if let Some(why) = withheld(&agent, &deps) {
+        return Err(why);
     }
     let name = text(t, "name", 200);
     let planned = PlannedTask {

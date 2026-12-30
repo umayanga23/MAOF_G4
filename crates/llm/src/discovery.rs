@@ -7,6 +7,13 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub async fn discover(request: &DiscoveryRequest) -> Result<AgentDiscovery, String> {
+    // Only the service's address was given: use the standard place for its card.
+    let mut request = request.clone();
+    if let Some(mut url) = reqwest::Url::parse(&request.card_url).ok().filter(|u| u.path() == "/" && u.query().is_none()) {
+        url.set_path("/.well-known/agent-card.json");
+        request.card_url = url.into();
+    }
+    let request = &request;
     let config = ExternalAgent {
         protocol: ExternalProtocol::A2aJsonRpc,
         endpoint: request.card_url.clone(),
@@ -116,10 +123,61 @@ fn security_required(
             .iter()
             .all(|r| !r.as_object().unwrap().is_empty()))
 }
-pub fn parse_card(card_url: &str, value: Value) -> Result<AgentDiscovery, String> {
-    if value["protocolVersion"] != "0.3.0" {
-        return Err("Discovery supports A2A protocolVersion 0.3.0 only.".into());
+/// Rewrites a 1.0 card to the 0.3 field layout and says which version its
+/// usable JSON-RPC interface speaks. 0.3 cards are returned unchanged.
+fn older_layout(mut card: Value) -> Result<(Value, &'static str), String> {
+    let Some(interfaces) = card.get("supportedInterfaces") else {
+        let version = card["protocolVersion"].as_str().unwrap_or("");
+        if version != "0.3" && !version.starts_with("0.3.") {
+            return Err("This Agent Card uses an unsupported A2A version. Versions 0.3 and 1.0 work.".into());
+        }
+        return Ok((card, "0.3.0"));
+    };
+    let interfaces = interfaces.as_array().filter(|v| v.len() <= 16).ok_or("Agent Card interfaces exceed supported limits.")?;
+    // Newest version first; a tenant would have to be sent with every request.
+    let usable = |major: &str| {
+        interfaces.iter().find(|i| {
+            i["protocolBinding"] == "JSONRPC"
+                && i["protocolVersion"].as_str().is_some_and(|v| v == major || v.starts_with(&format!("{major}.")))
+                && i["tenant"].as_str().is_none_or(str::is_empty)
+        })
+    };
+    let (interface, version) = usable("1")
+        .map(|i| (i, "1.0"))
+        .or_else(|| usable("0.3").map(|i| (i, "0.3.0")))
+        .ok_or("Agent Card offers no JSON-RPC interface for A2A 1.0 or 0.3 that this app can use.")?;
+    let url = interface["url"].clone();
+    // {"schemes": {"name": {"list": ["scope"]}}} was {"name": ["scope"]}.
+    fn requirements(holder: &mut Value) {
+        let Some(new) = holder.get("securityRequirements").cloned() else { return };
+        let old = new.as_array().map(|all| {
+            all.iter()
+                .map(|r| {
+                    let schemes = r["schemes"].as_object().cloned().unwrap_or_default();
+                    Value::Object(schemes.into_iter().map(|(name, scopes)| (name, scopes.get("list").cloned().unwrap_or_else(|| Value::Array(vec![])))).collect())
+                })
+                .collect()
+        });
+        holder["security"] = old.map_or(new, Value::Array);
     }
+    card["url"] = url;
+    card["preferredTransport"] = "JSONRPC".into();
+    if let Some(o) = card.as_object_mut() {
+        o.remove("additionalInterfaces");
+    }
+    requirements(&mut card);
+    for skill in card["skills"].as_array_mut().into_iter().flatten() {
+        if skill.is_object() {
+            requirements(skill);
+        }
+    }
+    Ok((card, version))
+}
+pub fn parse_card(card_url: &str, value: Value) -> Result<AgentDiscovery, String> {
+    if !value.is_object() {
+        return Err("Agent Card must be a JSON object.".into());
+    }
+    let (value, protocol_version) = older_layout(value)?;
     let primary = text(&value["url"])?;
     // Type definition defaults omitted preference to JSONRPC; explicit preference
     // is respected, with a declared JSONRPC additional interface as fallback.
@@ -145,8 +203,9 @@ pub fn parse_card(card_url: &str, value: Value) -> Result<AgentDiscovery, String
             interfaces.push((transport, text(&interface["url"])?));
         }
     }
-    // Check every declared address; do not follow any address while discovering.
-    for (_, endpoint) in &interfaces {
+    // Check every address this app could use; do not follow any while discovering.
+    // Other transports (such as gRPC) have addresses that are not web URLs.
+    for (_, endpoint) in interfaces.iter().filter(|(transport, _)| transport == "JSONRPC") {
         ExternalAgent {
             protocol: ExternalProtocol::A2aJsonRpc,
             endpoint: endpoint.clone(),
@@ -218,7 +277,7 @@ pub fn parse_card(card_url: &str, value: Value) -> Result<AgentDiscovery, String
         name: text(&value["name"])?,
         description: text(&value["description"])?,
         agent_version: text(&value["version"])?,
-        protocol_version: "0.3.0".into(),
+        protocol_version: protocol_version.into(),
         endpoint,
         streaming: flag(capabilities.get("streaming"))?,
         authentication_required,
